@@ -311,13 +311,20 @@ class GPT(nn.Module):
             x = block(x, ve, cos_sin, self.window_sizes[i])
         x = norm(x)
 
-        logits = self.lm_head(x).float()
+        logits = self.lm_head(x)
+        if targets is None:
+            return logits.float()
 
-        if targets is not None:
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1),
-                                   ignore_index=-1, reduction=reduction)
-            return loss
-        return logits
+        scores = logits.view(-1, logits.size(-1))
+        labels = targets.view(-1)
+        if self.training and reduction == "mean" and scores.dtype == torch.bfloat16:
+            # Keep token losses in BF16 but accumulate their mean in FP32.
+            with torch.autocast(scores.device.type, enabled=False):
+                losses = F.cross_entropy(scores, labels, ignore_index=-1, reduction="none")
+            return losses.sum(dtype=torch.float32) / labels.ne(-1).sum()
+
+        # The validation harness always receives FP32 per-token cross entropy.
+        return F.cross_entropy(scores.float(), labels, ignore_index=-1, reduction=reduction)
 
 # ---------------------------------------------------------------------------
 # Optimizer (MuonAdamW, single GPU only)
