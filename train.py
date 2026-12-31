@@ -279,23 +279,25 @@ class GPT(nn.Module):
         # Scale LR ∝ 1/√dmodel (tuned at 768 dim)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print(f"Scaling AdamW LRs by 1/sqrt({model_dim}/768) = {dmodel_lr_scale:.6f}")
-        param_groups = [
-            dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=value_embeds_params, lr=value_embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
-            dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
+        adam_groups = [
+            dict(params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
+            dict(params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
+            dict(params=value_embeds_params, lr=value_embedding_lr * dmodel_lr_scale, betas=adam_betas, eps=1e-10, weight_decay=0.0),
+            dict(params=resid_params, lr=scalar_lr * 0.01, betas=adam_betas, eps=1e-10, weight_decay=0.0),
+            dict(params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),
         ]
+        muon_groups = []
         for shape in sorted({p.shape for p in matrix_params}):
             group_params = [p for p in matrix_params if p.shape == shape]
-            param_groups.append(dict(
-                kind='muon', params=group_params, lr=matrix_lr,
+            muon_groups.append(dict(
+                params=group_params, lr=matrix_lr,
                 momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=weight_decay,
             ))
-        optimizer = MuonAdamW(param_groups)
-        for group in optimizer.param_groups:
-            group["initial_lr"] = group["lr"]
-        return optimizer
+        optimizers = (torch.optim.AdamW(adam_groups, fused=True), Muon(muon_groups))
+        for opt in optimizers:
+            for group in opt.param_groups:
+                group["initial_lr"] = group["lr"]
+        return optimizers
 
     def forward(self, idx, targets=None, reduction='mean'):
         B, T = idx.size()
@@ -327,7 +329,7 @@ class GPT(nn.Module):
         return F.cross_entropy(scores.float(), labels, ignore_index=-1, reduction=reduction)
 
 # ---------------------------------------------------------------------------
-# Optimizer (MuonAdamW, single GPU only)
+# Muon optimizer for the transformer matrices
 # ---------------------------------------------------------------------------
 
 polar_express_coeffs = [
@@ -337,16 +339,6 @@ polar_express_coeffs = [
     (3.285753657755655, -2.3681294933425376, 0.46449024233003106),
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
-
-def adamw_step(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
-    p.mul_(1 - lr_t * wd_t)
-    exp_avg.lerp_(grad, 1 - beta1_t)
-    exp_avg_sq.lerp_(grad.square(), 1 - beta2_t)
-    bias1 = 1 - beta1_t ** step_t
-    bias2 = 1 - beta2_t ** step_t
-    denom = (exp_avg_sq / bias2).sqrt() + eps_t
-    step_size = lr_t / bias1
-    p.add_(exp_avg / denom, alpha=-step_size)
 
 def muon_step(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
               momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
@@ -387,43 +379,15 @@ def muon_step(stacked_grads, stacked_params, momentum_buffer, second_momentum_bu
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
 
-class MuonAdamW(torch.optim.Optimizer):
-    """Combined optimizer: Muon for 2D matrix params, AdamW for others."""
+class Muon(torch.optim.Optimizer):
+    """Muon for groups of same-shaped matrices on a single GPU."""
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
-        # Reuse scalar tensors across optimizer steps.
-        self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_eps_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-
-    def _step_adamw(self, group):
-        for p in group['params']:
-            if p.grad is None:
-                continue
-            grad = p.grad
-            state = self.state[p]
-            if not state:
-                state['step'] = 0
-                state['exp_avg'] = torch.zeros_like(p)
-                state['exp_avg_sq'] = torch.zeros_like(p)
-            state['step'] += 1
-            self._adamw_step_t.fill_(state['step'])
-            self._adamw_lr_t.fill_(group['lr'])
-            self._adamw_beta1_t.fill_(group['betas'][0])
-            self._adamw_beta2_t.fill_(group['betas'][1])
-            self._adamw_eps_t.fill_(group['eps'])
-            self._adamw_wd_t.fill_(group['weight_decay'])
-            adamw_step(p, grad, state['exp_avg'], state['exp_avg_sq'],
-                       self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
-                       self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
 
     def _step_muon(self, group):
         params = group['params']
@@ -454,10 +418,8 @@ class MuonAdamW(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self):
         for group in self.param_groups:
-            if group['kind'] == 'adamw':
-                self._step_adamw(group)
-            elif group['kind'] == 'muon':
-                self._step_muon(group)
+            self._step_muon(group)
+
 
 # ---------------------------------------------------------------------------
 # Hyperparameters (edit these directly, no CLI flags needed)
@@ -526,30 +488,31 @@ def make_model(vocab_size):
         model = GPT(config)
     model.to_empty(device="cuda")
     model.init_weights()
-    optimizer = model.setup_optimizer(
+    optimizers = model.setup_optimizer(
         unembedding_lr=UNEMBEDDING_LR, embedding_lr=EMBEDDING_LR,
         value_embedding_lr=VALUE_EMBEDDING_LR,
         scalar_lr=SCALAR_LR, adam_betas=ADAM_BETAS,
         matrix_lr=MATRIX_LR, weight_decay=WEIGHT_DECAY,
     )
-    return model, optimizer
+    return model, optimizers
 
 
-def update(model, optimizer, step, progress):
+def update(model, optimizers, step, progress):
     multiplier = get_lr_multiplier(progress)
-    for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * multiplier
-        if group["kind"] == "muon":
-            group["momentum"] = get_muon_momentum(step)
-            group["weight_decay"] = get_weight_decay(progress)
-    optimizer.step()
+    for opt in optimizers:
+        for group in opt.param_groups:
+            group["lr"] = group["initial_lr"] * multiplier
+            if isinstance(opt, Muon):
+                group["momentum"] = get_muon_momentum(step)
+                group["weight_decay"] = get_weight_decay(progress)
+        opt.step()
     model.zero_grad(set_to_none=True)
     return multiplier
 
 
 def smoke_test(batch_size):
     """Exercise the real model and both optimizers without data or a training run."""
-    model, optimizer = make_model(VOCAB_SIZE)
+    model, optimizers = make_model(VOCAB_SIZE)
     x = torch.randint(VOCAB_SIZE, (batch_size, MAX_SEQ_LEN), device="cuda")
     y = torch.randint_like(x, VOCAB_SIZE)
     adam_weight = model.lm_head.weight
@@ -561,7 +524,7 @@ def smoke_test(batch_size):
         loss.backward()
         if not torch.isfinite(loss):
             raise RuntimeError("Non-finite smoke-test loss")
-        update(model, optimizer, step, 0.0)
+        update(model, optimizers, step, 0.0)
         print(f"smoke step {step + 1} | loss {loss.item():.6f}")
     for name, param, initial in zip(("AdamW", "Muon"), (adam_weight, muon_weight), before):
         if not torch.isfinite(param).all() or torch.equal(param, initial):
@@ -580,7 +543,7 @@ def train(batch_size, start_time):
         tokenizer = Tokenizer.from_directory()
     except FileNotFoundError:
         raise SystemExit("Tokenizer missing. Run 'uv run prepare.py' first.") from None
-    model, optimizer = make_model(tokenizer.get_vocab_size())
+    model, optimizers = make_model(tokenizer.get_vocab_size())
     num_params = model.num_scaling_params()["total"]
     print(f"Parameters: {num_params:,} | Estimated FLOPs/token: {model.estimate_flops():.3e}")
     grad_accum_steps = TOTAL_BATCH_SIZE // (batch_size * MAX_SEQ_LEN)
@@ -608,7 +571,7 @@ def train(batch_size, start_time):
         if not math.isfinite(train_loss) or train_loss > 100:
             raise RuntimeError(f"Training diverged at step {step}: {train_loss}")
         progress = total_training_time / TIME_BUDGET
-        multiplier = update(model, optimizer, step, progress)
+        multiplier = update(model, optimizers, step, progress)
         torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         if step >= warmup_steps:
