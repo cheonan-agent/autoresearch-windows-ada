@@ -1,29 +1,23 @@
 """
-Autoresearch pretraining script. Single-GPU, single-file.
+Autoresearch pretraining on a single NVIDIA GPU under native Windows.
 Cherry-picked and simplified from nanochat.
-Usage: uv run train.py
+Usage: uv run train.py [--smoke-test] [--batch-size 8] [--sdpa cudnn]
 """
 
-import os
-os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-
+import argparse
 import gc
 import math
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, asdict
+from functools import lru_cache
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
-
-from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
+from prepare import MAX_SEQ_LEN, TIME_BUDGET, VOCAB_SIZE, Tokenizer, make_dataloader, evaluate_bpb
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -58,6 +52,45 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([y1, y2], 3)
 
 
+@lru_cache(maxsize=8)
+def _window_bias(rows, left, device, dtype):
+    """A tile starts with `left` preceding keys. Row i can see keys i through i+left."""
+    i = torch.arange(rows, device=device)[:, None]
+    j = torch.arange(left + rows, device=device)[None, :]
+    bias = torch.zeros((rows, left + rows), device=device, dtype=dtype)
+    return bias.masked_fill_((j < i) | (j > i + left), -torch.inf)
+
+
+def causal_attention(q, k, v, left):
+    """Causal SDPA on (batch, time, heads, dim), including the key at t - left."""
+    if k.size(2) != q.size(2):
+        # Keep grouped-query models usable with backends that require equal head counts.
+        repeats = q.size(2) // k.size(2)
+        k = k.repeat_interleave(repeats, dim=2)
+        v = v.repeat_interleave(repeats, dim=2)
+    q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+    length = q.size(2)
+    if left >= length - 1:
+        return F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2)
+
+    # Avoid a dense T x T mask. With T=2048 and left=1024, the causal
+    # prefix has 1024 queries, followed by two tiles of 512 queries each.
+    prefix = max(1, left)
+    parts = [F.scaled_dot_product_attention(
+        q[:, :, :prefix], k[:, :, :prefix], v[:, :, :prefix], is_causal=True
+    ).transpose(1, 2)]
+    tile = (length - prefix + 1) // 2
+    for start in range(prefix, length, tile):
+        end = min(start + tile, length)
+        keys = slice(start - left, end)
+        bias = _window_bias(end - start, left, q.device, q.dtype)
+        part = F.scaled_dot_product_attention(
+            q[:, :, start:end], k[:, :, keys], v[:, :, keys], attn_mask=bias
+        )
+        parts.append(part.transpose(1, 2))
+    return torch.cat(parts, dim=1)
+
+
 class CausalSelfAttention(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
@@ -90,7 +123,7 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        y = causal_attention(q, k, v, window_size)
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -194,15 +227,15 @@ class GPT(nn.Module):
 
     def _compute_window_sizes(self, config):
         pattern = config.window_pattern.upper()
-        assert all(c in "SL" for c in pattern)
+        assert pattern and all(c in "SL" for c in pattern)
         long_window = config.sequence_len
         short_window = long_window // 2
-        char_to_window = {"L": (long_window, 0), "S": (short_window, 0)}
+        char_to_window = {"L": long_window, "S": short_window}
         window_sizes = []
         for layer_idx in range(config.n_layer):
             char = pattern[layer_idx % len(pattern)]
             window_sizes.append(char_to_window[char])
-        window_sizes[-1] = (long_window, 0)
+        window_sizes[-1] = long_window
         return window_sizes
 
     def estimate_flops(self):
@@ -216,8 +249,7 @@ class GPT(nn.Module):
         t = self.config.sequence_len
         attn_flops = 0
         for window_size in self.window_sizes:
-            window = window_size[0]
-            effective_seq = t if window < 0 else min(window, t)
+            effective_seq = min(window_size, t)
             attn_flops += 12 * h * q * effective_seq
         return 6 * (nparams - nparams_exclude) + attn_flops
 
@@ -302,8 +334,7 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
 
-@torch.compile(dynamic=False, fullgraph=True)
-def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
+def adamw_step(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
     p.mul_(1 - lr_t * wd_t)
     exp_avg.lerp_(grad, 1 - beta1_t)
     exp_avg_sq.lerp_(grad.square(), 1 - beta2_t)
@@ -313,9 +344,8 @@ def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_
     step_size = lr_t / bias1
     p.add_(exp_avg / denom, alpha=-step_size)
 
-@torch.compile(dynamic=False, fullgraph=True)
-def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
-                    momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
+def muon_step(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
+              momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
     # Nesterov momentum
     momentum = momentum_t.to(stacked_grads.dtype)
     momentum_buffer.lerp_(stacked_grads, 1 - momentum)
@@ -358,7 +388,7 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
-        # 0-D CPU tensors to avoid torch.compile recompilation when values change
+        # Reuse scalar tensors across optimizer steps.
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -387,9 +417,9 @@ class MuonAdamW(torch.optim.Optimizer):
             self._adamw_beta2_t.fill_(group['betas'][1])
             self._adamw_eps_t.fill_(group['eps'])
             self._adamw_wd_t.fill_(group['weight_decay'])
-            adamw_step_fused(p, grad, state['exp_avg'], state['exp_avg_sq'],
-                            self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
-                            self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
+            adamw_step(p, grad, state['exp_avg'], state['exp_avg_sq'],
+                       self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
+                       self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
 
     def _step_muon(self, group):
         params = group['params']
@@ -411,10 +441,10 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_beta2_t.fill_(group["beta2"] if group["beta2"] is not None else 0.0)
         self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
         self._muon_wd_t.fill_(group["weight_decay"])
-        muon_step_fused(stacked_grads, stacked_params,
-                        state["momentum_buffer"], state["second_momentum_buffer"],
-                        self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
-                        self._muon_beta2_t, group["ns_steps"], red_dim)
+        muon_step(stacked_grads, stacked_params,
+                  state["momentum_buffer"], state["second_momentum_buffer"],
+                  self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
+                  self._muon_beta2_t, group["ns_steps"], red_dim)
         torch._foreach_copy_(params, list(stacked_params.unbind(0)))
 
     @torch.no_grad()
@@ -448,25 +478,13 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEVICE_BATCH_SIZE = 8    # 32 accumulation steps at 2048 tokens per sequence
 
 # ---------------------------------------------------------------------------
-# Setup: tokenizer, model, optimizer, dataloader
+# Model setup and schedules
 # ---------------------------------------------------------------------------
 
-t_start = time.time()
-torch.manual_seed(42)
-torch.cuda.manual_seed(42)
-torch.set_float32_matmul_precision("high")
-device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
-H100_BF16_PEAK_FLOPS = 989.5e12
-
-tokenizer = Tokenizer.from_directory()
-vocab_size = tokenizer.get_vocab_size()
-print(f"Vocab size: {vocab_size:,}")
-
-def build_model_config(depth):
+def build_model_config(depth, vocab_size):
     base_dim = depth * ASPECT_RATIO
     model_dim = ((base_dim + HEAD_DIM - 1) // HEAD_DIM) * HEAD_DIM
     num_heads = model_dim // HEAD_DIM
@@ -476,44 +494,6 @@ def build_model_config(depth):
         window_pattern=WINDOW_PATTERN,
     )
 
-config = build_model_config(DEPTH)
-print(f"Model config: {asdict(config)}")
-
-with torch.device("meta"):
-    model = GPT(config)
-model.to_empty(device=device)
-model.init_weights()
-
-param_counts = model.num_scaling_params()
-print("Parameter counts:")
-for key, value in param_counts.items():
-    print(f"  {key:24s}: {value:,}")
-num_params = param_counts['total']
-num_flops_per_token = model.estimate_flops()
-print(f"Estimated FLOPs per token: {num_flops_per_token:e}")
-
-tokens_per_fwdbwd = DEVICE_BATCH_SIZE * MAX_SEQ_LEN
-assert TOTAL_BATCH_SIZE % tokens_per_fwdbwd == 0
-grad_accum_steps = TOTAL_BATCH_SIZE // tokens_per_fwdbwd
-
-optimizer = model.setup_optimizer(
-    unembedding_lr=UNEMBEDDING_LR,
-    embedding_lr=EMBEDDING_LR,
-    scalar_lr=SCALAR_LR,
-    adam_betas=ADAM_BETAS,
-    matrix_lr=MATRIX_LR,
-    weight_decay=WEIGHT_DECAY,
-)
-
-model = torch.compile(model, dynamic=False)
-
-train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
-x, y, epoch = next(train_loader)  # prefetch first batch
-
-print(f"Time budget: {TIME_BUDGET}s")
-print(f"Gradient accumulation steps: {grad_accum_steps}")
-
-# Schedules (all based on progress = training_time / TIME_BUDGET)
 
 def get_lr_multiplier(progress):
     if progress < WARMUP_RATIO:
@@ -524,107 +504,180 @@ def get_lr_multiplier(progress):
         cooldown = (1.0 - progress) / WARMDOWN_RATIO
         return cooldown * 1.0 + (1 - cooldown) * FINAL_LR_FRAC
 
+
 def get_muon_momentum(step):
     frac = min(step / 300, 1)
     return (1 - frac) * 0.85 + frac * 0.95
 
+
 def get_weight_decay(progress):
     return WEIGHT_DECAY * (1 - progress)
 
-# ---------------------------------------------------------------------------
-# Training loop
-# ---------------------------------------------------------------------------
 
-t_start_training = time.time()
-smooth_train_loss = 0
-total_training_time = 0
-step = 0
+def make_model(vocab_size):
+    config = build_model_config(DEPTH, vocab_size)
+    print(f"Model config: {asdict(config)}")
+    with torch.device("meta"):
+        model = GPT(config)
+    model.to_empty(device="cuda")
+    model.init_weights()
+    optimizer = model.setup_optimizer(
+        unembedding_lr=UNEMBEDDING_LR, embedding_lr=EMBEDDING_LR,
+        scalar_lr=SCALAR_LR, adam_betas=ADAM_BETAS,
+        matrix_lr=MATRIX_LR, weight_decay=WEIGHT_DECAY,
+    )
+    return model, optimizer
 
-while True:
-    torch.cuda.synchronize()
-    t0 = time.time()
-    for micro_step in range(grad_accum_steps):
-        with autocast_ctx:
-            loss = model(x, y)
-        train_loss = loss.detach()
-        loss = loss / grad_accum_steps
-        loss.backward()
-        x, y, epoch = next(train_loader)
 
-    # Progress and schedules
-    progress = min(total_training_time / TIME_BUDGET, 1.0)
-    lrm = get_lr_multiplier(progress)
-    muon_momentum = get_muon_momentum(step)
-    muon_weight_decay = get_weight_decay(progress)
+def update(model, optimizer, step, progress):
+    multiplier = get_lr_multiplier(progress)
     for group in optimizer.param_groups:
-        group["lr"] = group["initial_lr"] * lrm
-        if group['kind'] == 'muon':
-            group["momentum"] = muon_momentum
-            group["weight_decay"] = muon_weight_decay
+        group["lr"] = group["initial_lr"] * multiplier
+        if group["kind"] == "muon":
+            group["momentum"] = get_muon_momentum(step)
+            group["weight_decay"] = get_weight_decay(progress)
     optimizer.step()
     model.zero_grad(set_to_none=True)
+    return multiplier
 
-    train_loss_f = train_loss.item()
 
-    # Fast fail: abort if loss is exploding or NaN
-    if math.isnan(train_loss_f) or train_loss_f > 100:
-        print("FAIL")
-        exit(1)
+def smoke_test(batch_size):
+    """Exercise the real model and both optimizers without data or a training run."""
+    model, optimizer = make_model(VOCAB_SIZE)
+    x = torch.randint(VOCAB_SIZE, (batch_size, MAX_SEQ_LEN), device="cuda")
+    y = torch.randint_like(x, VOCAB_SIZE)
+    adam_weight = model.lm_head.weight
+    muon_weight = model.transformer.h[0].attn.c_proj.weight
+    before = [p.detach().clone() for p in (adam_weight, muon_weight)]
+    for step in range(2):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(x, y)
+        loss.backward()
+        if not torch.isfinite(loss):
+            raise RuntimeError("Non-finite smoke-test loss")
+        update(model, optimizer, step, 0.0)
+        print(f"smoke step {step + 1} | loss {loss.item():.6f}")
+    for name, param, initial in zip(("AdamW", "Muon"), (adam_weight, muon_weight), before):
+        if not torch.isfinite(param).all() or torch.equal(param, initial):
+            raise RuntimeError(f"{name} failed the parameter update check")
+    model.eval()
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        losses = model(x, y, reduction="none")
+    if losses.numel() != x.numel() or not torch.isfinite(losses).all():
+        raise RuntimeError("Invalid per-token evaluation loss")
+    print(f"GPU smoke test passed | BF16 | AdamW + Muon | "
+          f"peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
 
-    torch.cuda.synchronize()
-    t1 = time.time()
-    dt = t1 - t0
 
-    if step > 10:
-        total_training_time += dt
+def train(batch_size, start_time):
+    try:
+        tokenizer = Tokenizer.from_directory()
+    except FileNotFoundError:
+        raise SystemExit("Tokenizer missing. Run 'uv run prepare.py' first.") from None
+    model, optimizer = make_model(tokenizer.get_vocab_size())
+    num_params = model.num_scaling_params()["total"]
+    print(f"Parameters: {num_params:,} | Estimated FLOPs/token: {model.estimate_flops():.3e}")
+    grad_accum_steps = TOTAL_BATCH_SIZE // (batch_size * MAX_SEQ_LEN)
+    train_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "train")
+    x, y, epoch = next(train_loader)
+    print(f"Time budget: {TIME_BUDGET}s | Gradient accumulation steps: {grad_accum_steps}")
 
-    # Logging
-    ema_beta = 0.9
-    smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f
-    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1))
-    pct_done = 100 * progress
-    tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
-    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / H100_BF16_PEAK_FLOPS
-    remaining = max(0, TIME_BUDGET - total_training_time)
+    # Keep the same warm-up and five-minute measurement window as the original.
+    warmup_steps = 11
+    smooth_train_loss = 0.0
+    total_training_time = 0.0
+    step = 0
+    while total_training_time < TIME_BUDGET:
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        loss_sum = torch.zeros((), device="cuda")
+        for _ in range(grad_accum_steps):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = model(x, y)
+            loss_sum.add_(loss.detach())
+            (loss / grad_accum_steps).backward()
+            x, y, epoch = next(train_loader)
 
-    print(f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.1f}% | epoch: {epoch} | remaining: {remaining:.0f}s    ", end="", flush=True)
+        train_loss = loss_sum.item() / grad_accum_steps
+        if not math.isfinite(train_loss) or train_loss > 100:
+            raise RuntimeError(f"Training diverged at step {step}: {train_loss}")
+        progress = total_training_time / TIME_BUDGET
+        multiplier = update(model, optimizer, step, progress)
+        torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        if step >= warmup_steps:
+            total_training_time += dt
 
-    # GC management (Python's GC causes ~500ms stalls)
-    if step == 0:
-        gc.collect()
-        gc.freeze()
-        gc.disable()
-    elif (step + 1) % 5000 == 0:
-        gc.collect()
+        smooth_train_loss = 0.9 * smooth_train_loss + 0.1 * train_loss
+        debiased_loss = smooth_train_loss / (1 - 0.9 ** (step + 1))
+        remaining = max(0, TIME_BUDGET - total_training_time)
+        phase = f"warmup {step+1}/{warmup_steps}" if step < warmup_steps else f"{100*progress:.1f}%"
+        print(f"step {step:05d} ({phase}) | loss: {debiased_loss:.6f} | "
+              f"lrm: {multiplier:.2f} | dt: {dt*1000:.0f}ms | "
+              f"tok/sec: {int(TOTAL_BATCH_SIZE / dt):,} | epoch: {epoch} | "
+              f"remaining: {remaining:.0f}s", flush=True)
+        if step == 0:
+            gc.collect()
+            gc.freeze()
+            gc.disable()
+        elif (step + 1) % 5000 == 0:
+            gc.collect()
+        step += 1
 
-    step += 1
+    gc.enable()
+    print("Evaluating validation bits per byte...", flush=True)
+    model.eval()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        val_bpb = evaluate_bpb(model, tokenizer, batch_size)
+    if not math.isfinite(val_bpb):
+        raise RuntimeError("Non-finite validation loss")
+    measured_tokens = (step - warmup_steps) * TOTAL_BATCH_SIZE
+    print("---")
+    print(f"val_bpb:          {val_bpb:.6f}")
+    print(f"training_seconds: {total_training_time:.1f}")
+    print(f"total_seconds:    {time.perf_counter() - start_time:.1f}")
+    print(f"peak_vram_mb:     {torch.cuda.max_memory_allocated() / 2**20:.1f}")
+    print(f"tokens_per_sec:   {measured_tokens / total_training_time:.0f}")
+    print(f"total_tokens_M:   {step * TOTAL_BATCH_SIZE / 1e6:.1f}")
+    print(f"num_steps:        {step}")
+    print(f"num_params_M:     {num_params / 1e6:.1f}")
+    print(f"depth:            {DEPTH}")
 
-    # Time's up — but only stop after warmup steps so we don't count compilation
-    if step > 10 and total_training_time >= TIME_BUDGET:
-        break
 
-print()  # newline after \r training log
+def attention_context(preference):
+    if preference == "auto":
+        return nullcontext()
+    backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+    if preference == "cudnn":
+        backends.insert(0, SDPBackend.CUDNN_ATTENTION)
+    return sdpa_kernel(backends, set_priority=True)
 
-total_tokens = step * TOTAL_BATCH_SIZE
 
-# Final eval
-model.eval()
-with autocast_ctx:
-    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch-size", type=int, default=DEVICE_BATCH_SIZE,
+                        help="Sequences per GPU microbatch. Reduce this if memory runs out.")
+    parser.add_argument("--sdpa", choices=["cudnn", "auto", "efficient"], default="cudnn",
+                        help="Prefer cuDNN (default), use PyTorch's choice or skip cuDNN.")
+    parser.add_argument("--smoke-test", action="store_true",
+                        help="Test BF16 training and evaluation using synthetic tokens.")
+    args = parser.parse_args()
+    if args.batch_size <= 0 or TOTAL_BATCH_SIZE % (args.batch_size * MAX_SEQ_LEN):
+        parser.error(f"--batch-size must be a positive divisor of {TOTAL_BATCH_SIZE // MAX_SEQ_LEN}")
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+        parser.error("A CUDA-enabled PyTorch build and a GPU with native BF16 support are required.")
 
-# Final summary
-t_end = time.time()
-startup_time = t_start_training - t_start
-steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / H100_BF16_PEAK_FLOPS if total_training_time > 0 else 0
-peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+    start_time = time.perf_counter()
+    torch.manual_seed(42)
+    torch.set_float32_matmul_precision("high")
+    print(f"GPU: {torch.cuda.get_device_name()} | torch: {torch.__version__} | "
+          f"SDPA preference: {args.sdpa} | batch: {args.batch_size}")
+    with attention_context(args.sdpa):
+        if args.smoke_test:
+            smoke_test(args.batch_size)
+        else:
+            train(args.batch_size, start_time)
 
-print("---")
-print(f"val_bpb:          {val_bpb:.6f}")
-print(f"training_seconds: {total_training_time:.1f}")
-print(f"total_seconds:    {t_end - t_start:.1f}")
-print(f"peak_vram_mb:     {peak_vram_mb:.1f}")
-print(f"mfu_percent:      {steady_state_mfu:.2f}")
-print(f"total_tokens_M:   {total_tokens / 1e6:.1f}")
-print(f"num_steps:        {step}")
-print(f"num_params_M:     {num_params / 1e6:.1f}")
-print(f"depth:            {DEPTH}")
+
+if __name__ == "__main__":
+    main()
