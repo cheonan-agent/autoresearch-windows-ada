@@ -32,6 +32,7 @@ class GPTConfig:
     n_kv_head: int = 6
     n_embd: int = 768
     window_pattern: str = "SSSL"
+    block_size: int = 512
 
 
 def norm(x):
@@ -94,6 +95,8 @@ def causal_attention(q, k, v, left):
 class CausalSelfAttention(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
+        pattern = config.window_pattern.upper()
+        self.blocked = pattern[layer_idx % len(pattern)] == "B" and layer_idx < config.n_layer - 1
         self.n_head = config.n_head
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
@@ -123,8 +126,16 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = causal_attention(q, k, v, window_size)
-        y = y.contiguous().view(B, T, -1)
+        if self.blocked and T > window_size:
+            # Treat disjoint temporal blocks as independent causal sequences.
+            # Right padding cannot affect the real queries in the final block.
+            pad = (-T) % window_size
+            if pad:
+                q, k, v = (F.pad(t, (0, 0, 0, 0, 0, pad)) for t in (q, k, v))
+            q, k, v = (t.reshape(-1, window_size, *t.shape[2:]) for t in (q, k, v))
+            y = causal_attention(q, k, v, window_size).reshape(B, T + pad, -1)[:, :T]
+        else:
+            y = causal_attention(q, k, v, window_size).reshape(B, T, -1)
         y = self.c_proj(y)
         return y
 
@@ -227,10 +238,10 @@ class GPT(nn.Module):
 
     def _compute_window_sizes(self, config):
         pattern = config.window_pattern.upper()
-        assert pattern and all(c in "SL" for c in pattern)
+        assert pattern and all(c in "SLB" for c in pattern) and config.block_size > 0
         long_window = config.sequence_len
         short_window = long_window // 2
-        char_to_window = {"L": long_window, "S": short_window}
+        char_to_window = {"L": long_window, "S": short_window, "B": config.block_size}
         window_sizes = []
         for layer_idx in range(config.n_layer):
             char = pattern[layer_idx % len(pattern)]
@@ -428,7 +439,8 @@ class Muon(torch.optim.Optimizer):
 # Model architecture
 ASPECT_RATIO = 64       # model_dim = depth * ASPECT_RATIO
 HEAD_DIM = 128          # target head dimension for attention
-WINDOW_PATTERN = "L"    # sliding window pattern: L=full, S=half context
+WINDOW_PATTERN = "BBL"  # L=full, S=sliding, B=disjoint causal blocks
+BLOCK_SIZE = 512        # length of each disjoint block
 
 # Optimization
 TOTAL_BATCH_SIZE = 2**15 # 32,768 tokens per optimizer step
@@ -458,7 +470,7 @@ def build_model_config(depth, vocab_size):
     return GPTConfig(
         sequence_len=MAX_SEQ_LEN, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=WINDOW_PATTERN,
+        window_pattern=WINDOW_PATTERN, block_size=BLOCK_SIZE,
     )
 
 
