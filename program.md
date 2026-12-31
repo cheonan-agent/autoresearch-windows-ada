@@ -6,8 +6,8 @@ LLM이 단일 GPU에서 학습 실험을 진행합니다. Windows PowerShell에�
 
 새 실험을 설정하려면 사용자와 함께 다음을 진행하세요:
 
-1. **실행 태그(run tag) 합의**: 오늘 날짜를 바탕으로 태그를 제안하세요(예: `mar5`). `autoresearch/<tag>` 브랜치가 이미 존재해서는 안 됩니다. 완전히 새로운 실행이어야 합니다.
-2. **브랜치 생성**: 작업 트리가 깨끗한지 확인하고 master에서 `git checkout -b autoresearch/<tag>`를 실행하세요.
+1. **실행 태그 합의** — 새 연구를 시작할 때는 오늘 날짜를 바탕으로 사용하지 않은 태그를 제안하세요. 기존 실험을 이어갈 때는 해당 태그와 기록을 유지하세요.
+2. **브랜치 확인** — 작업 트리와 원격 상태를 확인하세요. `dec31-ada` 연구는 E001까지의 결과를 `main`에 병합했으므로 E002부터 `main`에서 이어갑니다. 새 연구를 별도로 진행할 때는 깨끗한 `main`에서 `git switch -c autoresearch/<tag>`를 실행하세요.
 3. **작업 범위 내(in-scope) 파일 읽기**: 이 레포지토리는 작습니다. 전체 맥락을 파악할 수 있도록 다음 파일들을 읽으세요:
    - `README.md` — 레포지토리의 배경 정보.
    - `prepare.py` — 고정 상수, 데이터 준비, 토크나이저, 데이터로더, 평가. 수정하지 마세요.
@@ -84,11 +84,11 @@ Codex가 작성한 각 커밋은 본문 아래에 빈 줄을 두고 공동 작�
 Co-Authored-By: Codex GPT-6.3-Astra (persistent) <codex@openai.com>
 ```
 
-모델이나 강도가 바뀌면 해당 값을 반영하세요. GitHub에 푸시하기 전에 `git log --format="%h %s%n%(trailers:key=Co-Authored-By)" origin/master..HEAD`로 이번 작업의 커밋을 확인하세요. 원본에서 가져온 기록과 다른 기여자의 커밋은 유지합니다.
+모델이나 강도가 바뀌면 해당 값을 반영하세요. GitHub에 푸시하기 전에 `git log --format="%h %s%n%(trailers:key=Co-Authored-By)" origin/main..HEAD`로 이번 작업의 커밋을 확인하세요. 원본에서 가져온 기록과 다른 기여자의 커밋은 유지합니다.
 
 ## 실험 루프
 
-실험은 전용 브랜치에서 실행됩니다(예: `autoresearch/mar5` 또는 `autoresearch/mar5-gpu0`).
+`dec31-ada`의 실험 후보는 실행 전에 로컬 커밋으로 보존합니다. `main`에는 채택한 학습 코드와 [연구 일지](RESEARCH.md)를 푸시합니다. 기각하거나 실패한 실험은 일지에 가설, 변경값, 결과, 판단 근거를 남깁니다.
 
 합의한 범위에서 다음 과정을 반복합니다.
 

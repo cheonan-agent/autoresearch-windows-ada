@@ -1,8 +1,10 @@
 # autoresearch for Windows + NVIDIA Ada Lovelace
 
-Windows PowerShell에서 NVIDIA GPU 한 장으로 약 5천만 개 매개변수의 GPT를 학습하고, 검증 데이터의 바이트당 비트 수(`val_bpb`)로 실험을 비교합니다. 값이 낮을수록 좋습니다.
+Windows PowerShell에서 NVIDIA GPU 한 장으로 GPT를 학습하고, 검증 데이터의 바이트당 비트 수(`val_bpb`)로 실험을 비교합니다. 값이 낮을수록 좋습니다.
 
 [karpathy/autoresearch](https://github.com/karpathy/autoresearch)의 [한국어판](https://github.com/cheonan-agent/autoresearch/tree/0309b02414446f64c7723395181de2a95ab7daca)을 바탕으로 만든 독립 저장소입니다. 원본의 [데이터 준비와 평가 코드](prepare.py), 2,048토큰 문맥, 300초 학습 예산을 유지합니다.
+
+**[RTX 4060 Ti 실험 일지](RESEARCH.md)**에서 현재 채택한 코드, 검증 BPB, 처리량, 사용 메모리와 각 실험의 판단 근거를 확인할 수 있습니다. `main`은 채택한 설정을 반영합니다.
 
 ## PowerShell에서 시작하기
 
@@ -28,9 +30,9 @@ uv run --locked train.py
 - 두 번째 명령은 준비 단계 11스텝을 거치고, 학습 시간이 300초에 도달하는 스텝까지 실행한 뒤 20,971,520토큰을 평가합니다. 준비와 평가에 걸리는 시간은 300초에 포함되지 않습니다.
 - 실험 결과는 마지막 요약에서 확인합니다. `val_bpb`는 검증 점수, `tokens_per_sec`는 준비 단계 이후 처리량, `peak_vram_mb`는 PyTorch가 할당한 최대 GPU 메모리(MiB)입니다. 실행마다 모델을 새로 초기화하며 체크포인트는 저장하지 않습니다.
 
-## RTX 4060 Ti 16GB에서 측정한 결과
+## RTX 4060 Ti 16GB의 최초 기준 실행
 
-[학습 코드 d05e6a3](https://github.com/cheonan-agent/autoresearch-windows-ada/commit/d05e6a3a413039992456128057f26671fa77f7e2)로 기본 설정에서 한 번 실행한 결과입니다. 데이터 준비 시간은 제외했습니다. GPU의 전력 설정과 다른 작업의 부하에 따라 처리량과 점수는 달라질 수 있습니다.
+[학습 코드 d05e6a3](https://github.com/cheonan-agent/autoresearch-windows-ada/commit/d05e6a3a413039992456128057f26671fa77f7e2)로 8층 모델과 업데이트당 524,288토큰을 사용한 결과입니다. 데이터 준비 시간은 제외했습니다. GPU의 전력 설정과 다른 작업의 부하에 따라 처리량과 점수는 달라질 수 있습니다.
 
 | 검증 BPB ↓ | 처리량 | 최대 GPU 메모리 | 측정 구간 | 준비·평가 포함 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -40,7 +42,9 @@ uv run --locked train.py
 
 ## GPU 설정
 
-| 항목 | 기본값 | 적용 방식 |
+아래 표는 최초 실행의 설정입니다. 최신값은 [실험 일지](RESEARCH.md)와 [학습 코드](train.py)의 설정에서 확인하세요.
+
+| 항목 | 최초 설정 | 적용 방식 |
 | --- | --- | --- |
 | 어텐션 | `--sdpa cudnn` | PyTorch SDPA에서 cuDNN을 우선하고, 지원하지 않는 입력에는 효율적 어텐션과 수학 연산 백엔드를 허용합니다. |
 | 문맥 | `SSSL` × 2 | 짧은 층 6개는 현재 토큰과 직전 최대 1,024개 토큰을 보고, 긴 층 2개는 현재까지의 전체 문맥을 봅니다. |
@@ -64,7 +68,7 @@ uv run --locked python -m unittest -v test_attention
 
 ## 실험 기록
 
-[program.md](program.md)에는 실험용 브랜치를 만들고 결과를 `results.tsv`에 기록하는 방법이 있습니다. [analysis.ipynb](analysis.ipynb)로 결과를 비교할 수 있습니다. 평가 기준을 유지하려면 실험 중에는 [train.py](train.py)만 수정하세요.
+`dec31-ada`의 E001까지는 `autoresearch/dec31-ada`에 보존했습니다. E002부터 [실험 일지](RESEARCH.md)와 채택 코드를 `main`에서 이어갑니다. [실험 절차](program.md)에 따라 각 실험에서는 [train.py](train.py)만 조정하고 [평가 코드](prepare.py)를 고정합니다. 원본 로그와 `results.tsv`는 로컬에서 보관하며 [analysis.ipynb](analysis.ipynb)로 분석할 수 있습니다.
 
 <details>
 <summary>원본 프로젝트의 배경과 예시 그래프</summary>
