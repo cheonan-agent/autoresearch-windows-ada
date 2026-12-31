@@ -464,7 +464,7 @@ WINDOW_PATTERN = "L"    # sliding window pattern: L=full, S=half context
 # Optimization
 TOTAL_BATCH_SIZE = 2**15 # 32,768 tokens per optimizer step
 EMBEDDING_LR = 0.6      # learning rate for token embeddings (Adam)
-VALUE_EMBEDDING_LR = 0.2  # learning rate for attention value embeddings (Adam)
+VALUE_EMBEDDING_LR = 0.05 # learning rate for attention value embeddings (Adam)
 UNEMBEDDING_LR = 0.004  # learning rate for lm_head (Adam)
 MATRIX_LR = 0.04        # learning rate for matrix parameters (Muon)
 SCALAR_LR = 0.5         # learning rate for per-layer scalars (Adam)
