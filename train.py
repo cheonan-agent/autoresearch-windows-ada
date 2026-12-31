@@ -172,6 +172,7 @@ class GPT(nn.Module):
         self.window_sizes = self._compute_window_sizes(config)
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
+            "pairs": nn.Embedding(2 * config.vocab_size, config.n_embd),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
@@ -194,6 +195,7 @@ class GPT(nn.Module):
     def init_weights(self):
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
+        torch.nn.init.zeros_(self.transformer.pairs.weight)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
         # Transformer blocks
         n_embd = self.config.n_embd
@@ -221,6 +223,7 @@ class GPT(nn.Module):
         self.cos, self.sin = cos, sin
         # Cast embeddings to bf16
         self.transformer.wte.to(dtype=torch.bfloat16)
+        self.transformer.pairs.to(dtype=torch.bfloat16)
         for ve in self.value_embeds.values():
             ve.to(dtype=torch.bfloat16)
 
@@ -253,7 +256,8 @@ class GPT(nn.Module):
         """Estimated FLOPs per token (forward + backward)."""
         nparams = sum(p.numel() for p in self.parameters())
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
-        nparams_exclude = (self.transformer.wte.weight.numel() + value_embeds_numel +
+        nparams_exclude = (self.transformer.wte.weight.numel() + self.transformer.pairs.weight.numel() +
+                           value_embeds_numel +
                           self.resid_lambdas.numel() + self.x0_lambdas.numel())
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
@@ -265,7 +269,7 @@ class GPT(nn.Module):
         return 6 * (nparams - nparams_exclude) + attn_flops
 
     def num_scaling_params(self):
-        wte = sum(p.numel() for p in self.transformer.wte.parameters())
+        wte = self.transformer.wte.weight.numel() + self.transformer.pairs.weight.numel()
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
@@ -281,7 +285,7 @@ class GPT(nn.Module):
         model_dim = self.config.n_embd
         matrix_params = list(self.transformer.h.parameters())
         value_embeds_params = list(self.value_embeds.parameters())
-        embedding_params = list(self.transformer.wte.parameters())
+        embedding_params = [self.transformer.wte.weight, self.transformer.pairs.weight]
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
@@ -315,7 +319,10 @@ class GPT(nn.Module):
         assert T <= self.cos.size(1)
         cos_sin = self.cos[:, :T], self.sin[:, :T]
 
-        x = self.transformer.wte(idx)
+        # A bounded pair table shares rows across adjacent token pairs.
+        prev = F.pad(idx[:, :-1], (1, 0))
+        pair_ids = (prev * 10007 + idx) % self.transformer.pairs.num_embeddings
+        x = self.transformer.wte(idx) + 0.25 * self.transformer.pairs(pair_ids)
         x = norm(x)
         x0 = x
         for i, block in enumerate(self.transformer.h):
