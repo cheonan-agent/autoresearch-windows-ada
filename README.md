@@ -1,4 +1,73 @@
-# autoresearch
+# autoresearch for Windows + NVIDIA Ada Lovelace
+
+Windows PowerShell에서 NVIDIA GPU 한 장으로 약 5천만 개 매개변수의 GPT를 학습하고, 검증 데이터의 바이트당 비트 수(`val_bpb`)로 실험을 비교합니다. 값이 낮을수록 좋습니다.
+
+[karpathy/autoresearch](https://github.com/karpathy/autoresearch)의 [한국어판](https://github.com/cheonan-agent/autoresearch/tree/0309b02414446f64c7723395181de2a95ab7daca)을 바탕으로 만든 독립 저장소입니다. 원본의 [데이터 준비와 평가 코드](prepare.py), 2,048토큰 문맥, 300초 학습 예산을 유지합니다.
+
+## PowerShell에서 시작하기
+
+**검증 환경**은 Windows x64, GeForce RTX 4060 Ti 16GB, Python 3.10, PyTorch 2.9.1+cu128입니다. [Git](https://git-scm.com/downloads/win), [uv](https://docs.astral.sh/uv/getting-started/installation/), CUDA 12.8 빌드와 호환되는 NVIDIA 드라이버가 필요합니다. `uv`가 프로젝트 전용 환경에 PyTorch를 설치합니다. WSL, 별도 FlashAttention 패키지, Triton은 필요하지 않습니다.
+
+```powershell
+git clone https://github.com/cheonan-agent/autoresearch-windows-ada.git
+Set-Location autoresearch-windows-ada
+uv sync --locked
+uv run --locked train.py --smoke-test
+```
+
+마지막 명령은 임의 토큰으로 BF16 순전파와 역전파를 두 번 수행합니다. AdamW와 Muon이 가중치를 바꾸고 토큰별 평가 손실이 유한하면 `GPU smoke test passed`를 출력합니다. 학습 데이터는 받지 않습니다.
+
+### 실제 학습과 검증
+
+```powershell
+uv run --locked prepare.py --download-workers 3
+uv run --locked train.py
+```
+
+- 첫 명령은 [ClimbMix](https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle) 훈련 샤드 10개와 고정 검증 샤드 1개를 받습니다. 전체 다운로드는 약 1GB입니다. `$HOME\.cache\autoresearch`에 데이터와 토크나이저가 있으면 재사용합니다.
+- 두 번째 명령은 준비 단계 11스텝을 거치고, 학습 시간이 300초에 도달하는 스텝까지 실행한 뒤 20,971,520토큰을 평가합니다. 준비와 평가에 걸리는 시간은 300초에 포함되지 않습니다.
+- 실험 결과는 마지막 요약에서 확인합니다. `val_bpb`는 검증 점수, `tokens_per_sec`는 준비 단계 이후 처리량, `peak_vram_mb`는 PyTorch가 할당한 최대 GPU 메모리(MiB)입니다. 실행마다 모델을 새로 초기화하며 체크포인트는 저장하지 않습니다.
+
+## RTX 4060 Ti 16GB에서 측정한 결과
+
+[학습 코드 d05e6a3](https://github.com/cheonan-agent/autoresearch-windows-ada/commit/d05e6a3a413039992456128057f26671fa77f7e2)로 기본 설정에서 한 번 실행한 결과입니다. 데이터 준비 시간은 제외했습니다. GPU의 전력 설정과 다른 작업의 부하에 따라 처리량과 점수는 달라질 수 있습니다.
+
+| 검증 BPB ↓ | 처리량 | 최대 GPU 메모리 | 측정 구간 | 준비·평가 포함 |
+| ---: | ---: | ---: | ---: | ---: |
+| **1.765440** | 56,345토큰/초 | 6,316.7 MiB | 307.1초 | 543.4초 |
+
+총 44스텝에서 약 2,307만 토큰을 처리했습니다. 처리량은 준비 단계 11스텝을 제외한 33스텝에 대해 계산했습니다.
+
+## GPU 설정
+
+| 항목 | 기본값 | 적용 방식 |
+| --- | --- | --- |
+| 어텐션 | `--sdpa cudnn` | PyTorch SDPA에서 cuDNN을 우선하고, 지원하지 않는 입력에는 효율적 어텐션과 수학 연산 백엔드를 허용합니다. |
+| 문맥 | `SSSL` × 2 | 짧은 층 6개는 현재 토큰과 직전 최대 1,024개 토큰을 보고, 긴 층 2개는 현재까지의 전체 문맥을 봅니다. |
+| GPU 배치 | `--batch-size 8` | 8개 시퀀스 × 2,048토큰 × 32회 기울기 누적 = 업데이트당 524,288토큰입니다. |
+| 연산 | BF16 혼합 정밀도 | 모델과 옵티마이저는 `torch.compile` 없이 실행합니다. |
+
+짧은 층에서는 처음 1,024개 쿼리를 인과적 어텐션으로 처리합니다. 나머지를 512개씩 나눠 각 구간에서 필요한 키와 값을 잘라 쓰고 작은 마스크를 재사용합니다. [테스트](test_attention.py)에서 전체 마스크를 사용한 기준 구현과 출력 및 기울기를 비교합니다.
+
+```powershell
+uv run --locked python -m unittest -v test_attention
+```
+
+### 문제가 생기면
+
+| 증상 | 해결 방법 |
+| --- | --- |
+| GPU 메모리 부족 | `uv run --locked train.py --batch-size 4` 또는 `--batch-size 2`를 사용하세요. 기울기 누적 횟수가 자동 조정됩니다. |
+| cuDNN 실행 오류 | `uv run --locked train.py --smoke-test --sdpa efficient`로 확인하고 실제 학습에도 같은 옵션을 적용하세요. `--sdpa auto`는 PyTorch의 기본 선택을 사용합니다. |
+| CUDA를 인식하지 못함 | `nvidia-smi`와 `uv run --locked python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`로 드라이버와 프로젝트 환경을 확인하세요. |
+| 토크나이저 또는 데이터 없음 | `uv run --locked prepare.py --download-workers 3`을 완료한 뒤 다시 실행하세요. |
+
+## 실험 기록
+
+[program.md](program.md)에는 실험용 브랜치를 만들고 결과를 `results.tsv`에 기록하는 방법이 있습니다. [analysis.ipynb](analysis.ipynb)로 결과를 비교할 수 있습니다. 평가 기준을 유지하려면 실험 중에는 [train.py](train.py)만 수정하세요.
+
+<details>
+<summary>원본 프로젝트의 배경과 예시 그래프</summary>
 
 ![티저 이미지](progress.png)
 
@@ -6,79 +75,7 @@
 
 아이디어는 이렇습니다. AI 에이전트에게 작지만 제대로 된 LLM 학습 환경을 주고, 밤새 자율적으로 실험하게 하는 것입니다. 에이전트는 코드를 수정하고, 5분간 학습하고, 결과가 개선되었는지 확인한 뒤 유지(keep)하거나 폐기(discard)하고, 이 과정을 반복합니다. 아침에 일어나면 실험 로그와 (바라건대) 더 나은 모델을 얻게 됩니다. 이곳의 학습 코드는 [nanochat](https://github.com/karpathy/nanochat)을 단일 GPU용으로 단순화한 구현입니다. 핵심은 연구자로서 평소 하던 것처럼 Python 파일을 직접 건드리지 않는다는 점입니다. 대신 AI 에이전트에게 컨텍스트를 제공하고 자율 연구 조직을 구성하는 `program.md` Markdown 파일을 프로그래밍하게 됩니다. 이 레포지토리의 기본 `program.md`는 의도적으로 최소한의 뼈대만 갖춘 베이스라인(baseline)으로 두었습니다. 그래도 시간을 두고 이 파일을 반복 개선하면서 연구를 가장 빠르게 진전시키는 "연구 조직 코드(research org code)"를 찾아가는 방법이나, 에이전트를 더 투입하는 방법 등은 쉽게 짐작할 수 있을 것입니다. 이 프로젝트에 대한 조금 더 자세한 배경은 이 [트윗](https://x.com/karpathy/status/2029701092347630069)과 [이 트윗](https://x.com/karpathy/status/2031135152349524125)에 있습니다.
 
-## 작동 방식
-
-이 레포지토리는 의도적으로 작게 유지되며, 실제로 중요한 파일은 세 개뿐입니다:
-
-- **`prepare.py`** — 고정 상수, 일회성 데이터 준비(학습 데이터 다운로드, BPE 토크나이저 학습), 런타임 유틸리티(데이터로더, 평가). 수정하지 않습니다.
-- **`train.py`** — 에이전트가 편집하는 유일한 파일. 전체 GPT 모델, 옵티마이저(Muon + AdamW), 학습 루프가 들어 있습니다. 아키텍처, 하이퍼파라미터, 옵티마이저, 배치 크기 등 무엇이든 바꿀 수 있습니다. **이 파일은 에이전트가 편집하고 반복 개선합니다**.
-- **`program.md`** — 에이전트 하나를 위한 기본 지침. 에이전트가 이 파일을 읽게 한 뒤 맡겨 두세요. **이 파일은 사람이 편집하고 반복 개선합니다**.
-
-설계상 학습은 컴퓨팅 환경의 세부 사양과 관계없이 **고정된 5분의 시간 예산(time budget)** 동안 실행됩니다. 이 시간은 실제 경과 시간(wall clock) 기준이며 시작/컴파일 시간은 제외합니다. 지표는 **val_bpb**(validation bits per byte, 검증 데이터의 바이트당 비트 수)입니다. 낮을수록 좋으며, 어휘 크기(vocab size)와 무관하므로 아키텍처를 바꿔도 공정하게 비교할 수 있습니다.
-
-신경망이 처음이라면, 이 ["왕초보 가이드(Dummy's Guide)"](https://x.com/hooeem/status/2030720614752039185)가 배경지식을 훨씬 더 폭넓게 쌓기에 꽤 좋아 보입니다.
-
-## 빠른 시작
-
-**요구 사항:** NVIDIA GPU 1개(H100에서 테스트됨), Python 3.10 이상, [uv](https://docs.astral.sh/uv/).
-
-```bash
-
-# 1. uv 프로젝트 관리 도구 설치 (아직 없는 경우)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# 2. 의존성 설치
-uv sync
-
-# 3. 데이터 다운로드 및 토크나이저 학습 (최초 1회, 약 2분)
-uv run prepare.py
-
-# 4. 학습 실험을 수동으로 1회 실행 (약 5분)
-uv run train.py
-```
-
-위 명령이 모두 정상적으로 실행되면 환경이 제대로 설정된 것이며, 자율 연구 모드로 들어갈 수 있습니다.
-
-## 에이전트 실행
-
-이 레포지토리에서 Claude/Codex 등 원하는 에이전트를 권한 확인(permissions)을 모두 끈 상태로 실행한 뒤, 다음과 같은 프롬프트를 입력하면 됩니다:
-
-```
-안녕, program.md를 살펴보고 새 실험을 시작해 보자! 먼저 설정(setup)부터 하자.
-```
-
-`program.md` 파일은 본질적으로 초경량 "스킬(skill)"입니다.
-
-## 프로젝트 구조
-
-```
-prepare.py      — 상수, 데이터 준비 + 런타임 유틸리티 (수정 금지)
-train.py        — 모델, 옵티마이저, 학습 루프 (에이전트가 수정)
-program.md      — 에이전트 지침
-pyproject.toml  — 의존성
-```
-
-## 설계 결정
-
-- **수정할 파일은 하나.** 에이전트는 `train.py`만 건드립니다. 덕분에 작업 범위가 관리 가능한 수준으로 유지되고 diff도 검토하기 쉽습니다.
-- **고정된 시간 예산.** 학습은 사용하는 플랫폼과 관계없이 항상 정확히 5분 동안 실행됩니다. 따라서 시간당 약 12개, 자는 동안 약 100개의 실험을 기대할 수 있습니다. 이 설계 결정에는 두 가지 장점이 있습니다. 첫째, 에이전트가 무엇을 바꾸든(모델 크기, 배치 크기, 아키텍처 등) 실험 결과를 서로 직접 비교할 수 있습니다. 둘째, autoresearch는 그 시간 예산 안에서 여러분의 플랫폼에 가장 최적화된 모델을 찾게 됩니다. 단점은 여러분의 실행과 그 결과를 다른 컴퓨팅 플랫폼을 쓰는 사람들의 것과 비교할 수 없게 된다는 점입니다.
-- **자체 완결형(self-contained).** PyTorch와 몇 가지 작은 패키지 외에는 외부 의존성이 없습니다. 분산 학습도, 복잡한 설정도 없습니다. GPU 하나, 파일 하나, 지표 하나입니다.
-
-## 플랫폼 지원
-
-이 코드는 현재 단일 NVIDIA GPU를 필요로 합니다. 원칙적으로 CPU, MPS 및 기타 플랫폼을 지원하는 것도 충분히 가능하지만, 그러면 코드가 비대해집니다. 지금 당장 이 일을 제가 직접 맡고 싶은지는 100% 확신하지 못하겠습니다. 더 폭넓은 플랫폼을 지원하는 전체/부모(parent) 레포지토리인 nanochat에는 Flash Attention 3 커널의 대체(fallback) 구현, 범용 디바이스 지원, 자동 감지 등 다양한 해결책이 있으니 직접 참고하거나 에이전트가 참고하게 하면 됩니다. 다른 플랫폼을 위한 포크(fork)나 디스커션(discussion)도 자유롭게 만들어 주세요. 이 README에 "주목할 만한 포크" 같은 섹션을 새로 만들어 기꺼이 링크하겠습니다.
-
-H100보다 훨씬 작은 컴퓨팅 플랫폼에서 autoresearch를 이리저리 실험해 보려는 관심이 많은 것 같아 몇 마디 덧붙입니다. 더 작은 컴퓨터(맥북 등)에서 autoresearch를 실행해 보려면 아래 포크 중 하나를 추천합니다. 이와 더불어, 포크를 만들려는 분들을 위해 훨씬 작은 모델에 맞춰 기본값을 조정하는 방법을 몇 가지 권해 드립니다:
-
-1. 그럭저럭 괜찮은 결과를 얻으려면 엔트로피가 훨씬 낮은 데이터셋을 쓰는 것이 좋습니다. 예를 들어 이 [TinyStories 데이터셋](https://huggingface.co/datasets/karpathy/tinystories-gpt4-clean)은 GPT-4가 생성한 짧은 이야기 모음입니다. 데이터가 다루는 범위가 훨씬 좁기 때문에, 훨씬 작은 모델로도 (학습 후 샘플링해 보면) 그럴듯한 결과를 볼 수 있습니다.
-2. `vocab_size`를 줄여 보는 실험도 해 볼 만합니다. 예를 들어 8192에서 4096, 2048, 1024로 줄이거나, 아예 UTF-8 인코딩 후 나올 수 있는 256가지 바이트만 사용하는 단순한 바이트 단위(byte-level) 토크나이저를 쓸 수도 있습니다.
-3. `prepare.py`에서 `MAX_SEQ_LEN`을 크게 낮추는 것이 좋습니다. 컴퓨터에 따라 256 정도까지 낮춰도 됩니다. `MAX_SEQ_LEN`을 낮출 때는 이를 보완하기 위해 `train.py`의 `DEVICE_BATCH_SIZE`를 조금 늘려 보는 것도 좋습니다. 순전파/역전파(fwd/bwd pass) 한 번에 처리하는 토큰 수는 이 두 값의 곱입니다.
-4. 역시 `prepare.py`에서 `EVAL_TOKENS`를 줄여, 검증 손실(validation loss)을 훨씬 적은 데이터로 평가하도록 하는 것이 좋습니다.
-5. `train.py`에서 모델 복잡도를 조절하는 가장 중요한 단일 손잡이(knob)는 `DEPTH`입니다(여기서는 기본값 8). 많은 변수가 이 값의 함수로 정해지므로, 예를 들어 4 정도로 낮춰 보세요.
-6. `WINDOW_PATTERN`은 "L"만 쓰는 편이 좋을 가능성이 높습니다. "SSSL"은 교대로 배치되는 띠 모양 어텐션(alternating banded attention) 패턴을 사용하는데, 여러분의 환경에서는 매우 비효율적일 수 있기 때문입니다. 직접 시도해 보세요.
-7. `TOTAL_BATCH_SIZE`도 크게 낮추는 것이 좋지만, 2의 거듭제곱은 유지하세요. 예를 들어 `2**14`(약 16K) 정도까지도 낮출 수 있겠지만, 딱 잘라 말하기는 어렵습니다.
-
-이 정도가 만져 볼 만한 하이퍼파라미터라고 생각합니다. 즐겨 쓰는 코딩 에이전트에게 이 가이드와 전체 소스 코드를 복사해 붙여 넣고 도움을 요청해 보세요.
+</details>
 
 ## 주목할 만한 포크
 
