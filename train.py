@@ -1,7 +1,7 @@
 """
 Autoresearch pretraining on a single NVIDIA GPU under native Windows.
 Cherry-picked and simplified from nanochat.
-Usage: uv run train.py [--smoke-test] [--batch-size 8] [--sdpa cudnn]
+Usage: uv run train.py [--smoke-test] [--batch-size 4] [--sdpa cudnn]
 """
 
 import argparse
@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from prepare import MAX_SEQ_LEN, TIME_BUDGET, VOCAB_SIZE, Tokenizer, make_dataloader, evaluate_bpb
+from prepare import EVAL_TOKENS, MAX_SEQ_LEN, TIME_BUDGET, VOCAB_SIZE, Tokenizer, make_dataloader, evaluate_bpb
 
 # ---------------------------------------------------------------------------
 # GPT Model
@@ -480,13 +480,13 @@ class Muon(torch.optim.Optimizer):
 # ---------------------------------------------------------------------------
 
 # Model architecture
-ASPECT_RATIO = 64       # model_dim = depth * ASPECT_RATIO
+ASPECT_RATIO = 96       # model_dim = depth * ASPECT_RATIO
 HEAD_DIM = 128          # target head dimension for attention
-WINDOW_PATTERN = "BBL"  # L=full, S=sliding, B=disjoint causal blocks
+WINDOW_PATTERN = "BL"   # L=full, S=sliding, B=disjoint causal blocks
 BLOCK_SIZE = 512        # length of each disjoint block
 
 # Optimization
-TOTAL_BATCH_SIZE = 2**15 # 32,768 tokens per optimizer step
+TOTAL_BATCH_SIZE = 20 * MAX_SEQ_LEN  # 40,960 tokens per optimizer step
 EMBEDDING_LR = 0.6      # learning rate for token embeddings (Adam)
 VALUE_EMBEDDING_LR = 0.05 # learning rate for attention value embeddings (Adam)
 UNEMBEDDING_LR = 0.004  # learning rate for lm_head (Adam)
@@ -499,7 +499,7 @@ WARMDOWN_RATIO = 1.0    # fraction of time budget for LR warmdown
 FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
-DEPTH = 6               # number of transformer layers
+DEPTH = 4               # number of transformer layers
 DEVICE_BATCH_SIZE = 4    # sequences per GPU microbatch
 
 # ---------------------------------------------------------------------------
@@ -708,8 +708,10 @@ def main():
     parser.add_argument("--smoke-test", action="store_true",
                         help="Test BF16 training and evaluation using synthetic tokens.")
     args = parser.parse_args()
-    if args.batch_size <= 0 or TOTAL_BATCH_SIZE % (args.batch_size * MAX_SEQ_LEN):
-        parser.error(f"--batch-size must be a positive divisor of {TOTAL_BATCH_SIZE // MAX_SEQ_LEN}")
+    # Each microbatch must divide both budgets without dropping evaluation tokens.
+    common = math.gcd(TOTAL_BATCH_SIZE, EVAL_TOKENS) // MAX_SEQ_LEN
+    if args.batch_size <= 0 or common % args.batch_size:
+        parser.error(f"--batch-size must be a positive divisor of {common}")
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
         parser.error("A CUDA-enabled PyTorch build and a GPU with native BF16 support are required.")
 
