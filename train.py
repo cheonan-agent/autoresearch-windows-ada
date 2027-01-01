@@ -538,7 +538,8 @@ def update(model, optimizers, step, progress):
                 group["momentum"] = get_muon_momentum(step)
                 group["weight_decay"] = get_weight_decay(progress)
         opt.step()
-    model.zero_grad(set_to_none=True)
+    # Graph replay writes into the original gradient buffers.
+    model.zero_grad(set_to_none=False)
     return multiplier
 
 
@@ -583,6 +584,17 @@ def train(batch_size, start_time):
     x, y, epoch = next(train_loader)
     print(f"Time budget: {TIME_BUDGET}s | Gradient accumulation steps: {grad_accum_steps}")
 
+    # The loader refills the same two CUDA tensors for every microbatch.
+    def backward():
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(x, y)
+        (loss / grad_accum_steps).backward()
+        return loss.detach()
+
+    graph = None
+    copy_done = torch.cuda.Event()
+    copy_done.record()
+
     # Keep the same warm-up and five-minute measurement window as the original.
     warmup_steps = 11
     smooth_train_loss = 0.0
@@ -591,13 +603,23 @@ def train(batch_size, start_time):
     while total_training_time < TIME_BUDGET:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
+        if step == 3:
+            # Capture within the original warm-up, with existing gradient buffers.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                static_loss = backward()
         loss_sum = torch.zeros((), device="cuda")
         for _ in range(grad_accum_steps):
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = model(x, y)
-            loss_sum.add_(loss.detach())
-            (loss / grad_accum_steps).backward()
+            if graph is None:
+                loss = backward()
+            else:
+                graph.replay()
+                loss = static_loss
+            loss_sum.add_(loss)
+            # Wait only for the input copy before reusing the pinned CPU buffer.
+            copy_done.synchronize()
             x, y, epoch = next(train_loader)
+            copy_done.record()
 
         train_loss = loss_sum.item() / grad_accum_steps
         if not math.isfinite(train_loss) or train_loss > 100:
@@ -677,7 +699,8 @@ def main():
         if args.smoke_test:
             smoke_test(args.batch_size)
         else:
-            train(args.batch_size, start_time)
+            with torch.cuda.stream(torch.cuda.Stream()):
+                train(args.batch_size, start_time)
 
 
 if __name__ == "__main__":
