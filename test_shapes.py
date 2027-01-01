@@ -1,0 +1,57 @@
+"""Regression tests for independent depth and width in the Ada experiments."""
+import contextlib
+import io
+import unittest
+
+import torch
+
+from train import (GPT, HEAD_DIM, MAX_SEQ_LEN, TOTAL_BATCH_SIZE, VOCAB_SIZE,
+                   build_model_config, parse_args)
+
+
+class ShapeTests(unittest.TestCase):
+    def test_reference_layout(self):
+        args = parse_args([])
+        self.assertEqual((args.depth, args.width, args.seed, args.batch_size), (4, 384, 42, 4))
+        self.assertEqual(TOTAL_BATCH_SIZE, 40960)
+        with torch.device("meta"):
+            model = GPT(build_model_config(args.depth, VOCAB_SIZE, args.width))
+        self.assertEqual(model.num_scaling_params()["total"], 70000840)
+        self.assertEqual(model.transformer.h[0].mlp.c_proj.in_features, 1024)
+        self.assertEqual(model.window_sizes, [512, 2048, 512, 2048])
+
+    def test_independent_depth_width(self):
+        for depth in (3, 4, 5, 6, 8):
+            for width in (256, 384, 512, 640, 768, 1024):
+                with self.subTest(depth=depth, width=width):
+                    cfg = build_model_config(depth, VOCAB_SIZE, width)
+                    with torch.device("meta"):
+                        model = GPT(cfg)
+                        batch = torch.empty((2, 32), dtype=torch.long)
+                        self.assertEqual(model(batch).shape, (2, 32, VOCAB_SIZE))
+                    self.assertEqual(cfg.n_head * HEAD_DIM, width)
+                    self.assertEqual(cfg.n_head, cfg.n_kv_head)
+                    self.assertEqual(len(model.transformer.h), depth)
+                    for i, block in enumerate(model.transformer.h):
+                        self.assertEqual(block.mlp.c_proj.out_features, width)
+                        hidden = block.mlp.c_proj.in_features
+                        self.assertEqual(hidden % 64, 0)
+                        self.assertLessEqual(abs(hidden - 8 * width / 3), 32)
+                        self.assertEqual(model.window_sizes[i] == MAX_SEQ_LEN,
+                                         str(i) in model.value_embeds)
+                    self.assertEqual(model.window_sizes[-1], MAX_SEQ_LEN)
+
+    def test_cli(self):
+        args = parse_args("--depth 5 --width 640 --batch-size 10 --seed 7 --max-vram-mib 12288".split())
+        self.assertEqual((args.depth, args.width, args.batch_size, args.seed, args.max_vram_mib),
+                         (5, 640, 10, 7, 12288))
+        self.assertEqual(parse_args(["--sdpa", "flash"]).sdpa, "flash")
+        for invalid in ("--depth 0", "--depth -2", "--width 0", "--width 500",
+                        "--batch-size 8", "--max-vram-mib -1"):
+            with self.subTest(invalid=invalid), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parse_args(invalid.split())
+
+
+if __name__ == "__main__":
+    unittest.main()

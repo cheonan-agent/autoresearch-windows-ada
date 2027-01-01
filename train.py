@@ -1,7 +1,7 @@
 """
 Autoresearch pretraining on a single NVIDIA GPU under native Windows.
 Cherry-picked and simplified from nanochat.
-Usage: uv run train.py [--smoke-test] [--batch-size 4] [--sdpa cudnn]
+Usage: uv run --locked train.py [--depth 4] [--width 384] [--batch-size 4] [--smoke-test]
 """
 
 import argparse
@@ -167,8 +167,9 @@ class SwiGLU(torch.autograd.Function):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        # Match the parameter count of the 4x two-matrix MLP at width 384.
-        hidden = 8 * config.n_embd // 3
+        # Round 8/3 * width to the nearest 64 for tensor-core friendly GEMMs.
+        # At width 384 this is exactly the original 1,024 channels.
+        hidden = 64 * ((8 * config.n_embd + 96) // 192)
         self.c_fc = nn.Linear(config.n_embd, 2 * hidden, bias=False)
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
 
@@ -500,11 +501,11 @@ class Muon(torch.optim.Optimizer):
 
 
 # ---------------------------------------------------------------------------
-# Hyperparameters (edit these directly, no CLI flags needed)
+# Defaults for the fixed-time experiments
 # ---------------------------------------------------------------------------
 
 # Model architecture
-ASPECT_RATIO = 96       # model_dim = depth * ASPECT_RATIO
+WIDTH = 384             # independent of the number of transformer layers
 HEAD_DIM = 128          # target head dimension for attention
 WINDOW_PATTERN = "BL"   # L=full, S=sliding, B=disjoint causal blocks
 BLOCK_SIZE = 512        # length of each disjoint block
@@ -530,14 +531,18 @@ DEVICE_BATCH_SIZE = 4    # sequences per GPU microbatch
 # Model setup and schedules
 # ---------------------------------------------------------------------------
 
-def build_model_config(depth, vocab_size):
-    base_dim = depth * ASPECT_RATIO
-    model_dim = ((base_dim + HEAD_DIM - 1) // HEAD_DIM) * HEAD_DIM
-    num_heads = model_dim // HEAD_DIM
+def build_model_config(depth, vocab_size, width=WIDTH):
+    if depth < 1:
+        raise ValueError("--depth must be positive")
+    if width < HEAD_DIM or width % HEAD_DIM:
+        raise ValueError(f"--width must be a positive multiple of {HEAD_DIM}")
+    num_heads = width // HEAD_DIM
+    # Align alternating full attention with the value embeddings from the last layer.
+    pattern = "LB" if WINDOW_PATTERN == "BL" and depth % 2 else WINDOW_PATTERN
     return GPTConfig(
         sequence_len=MAX_SEQ_LEN, vocab_size=vocab_size,
-        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=WINDOW_PATTERN, block_size=BLOCK_SIZE,
+        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=width,
+        window_pattern=pattern, block_size=BLOCK_SIZE,
     )
 
 
@@ -560,8 +565,8 @@ def get_weight_decay(progress):
     return WEIGHT_DECAY * (1 - progress)
 
 
-def make_model(vocab_size):
-    config = build_model_config(DEPTH, vocab_size)
+def make_model(vocab_size, depth=DEPTH, width=WIDTH):
+    config = build_model_config(depth, vocab_size, width)
     print(f"Model config: {asdict(config)}")
     with torch.device("meta"):
         model = GPT(config)
@@ -590,9 +595,9 @@ def update(model, optimizers, step, progress):
     return multiplier
 
 
-def smoke_test(batch_size):
+def smoke_test(batch_size, depth=DEPTH, width=WIDTH):
     """Exercise the real model and both optimizers without data or a training run."""
-    model, optimizers = make_model(VOCAB_SIZE)
+    model, optimizers = make_model(VOCAB_SIZE, depth, width)
     x = torch.randint(VOCAB_SIZE, (batch_size, MAX_SEQ_LEN), device="cuda")
     y = torch.randint_like(x, VOCAB_SIZE)
     adam_weight = model.lm_head.weight
@@ -618,12 +623,12 @@ def smoke_test(batch_size):
           f"peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
 
 
-def train(batch_size, start_time):
+def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
     try:
         tokenizer = Tokenizer.from_directory()
     except FileNotFoundError:
         raise SystemExit("Tokenizer missing. Run 'uv run prepare.py' first.") from None
-    model, optimizers = make_model(tokenizer.get_vocab_size())
+    model, optimizers = make_model(tokenizer.get_vocab_size(), depth, width)
     num_params = model.num_scaling_params()["total"]
     print(f"Parameters: {num_params:,} | Estimated FLOPs/token: {model.estimate_flops():.3e}")
     grad_accum_steps = TOTAL_BATCH_SIZE // (batch_size * MAX_SEQ_LEN)
@@ -711,45 +716,75 @@ def train(batch_size, start_time):
     print(f"total_tokens_M:   {step * TOTAL_BATCH_SIZE / 1e6:.1f}")
     print(f"num_steps:        {step}")
     print(f"num_params_M:     {num_params / 1e6:.1f}")
-    print(f"depth:            {DEPTH}")
+    print(f"depth:            {model.config.n_layer}")
+    print(f"width:            {model.config.n_embd}")
+    print(f"peak_reserved_mb: {torch.cuda.max_memory_reserved() / 2**20:.1f}")
 
 
 def attention_context(preference):
     if preference == "auto":
         return nullcontext()
+    if preference == "flash":
+        # Strict selection: unsupported kernels must fail instead of silently falling back.
+        return sdpa_kernel(SDPBackend.FLASH_ATTENTION)
     backends = [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
     if preference == "cudnn":
         backends.insert(0, SDPBackend.CUDNN_ATTENTION)
     return sdpa_kernel(backends, set_priority=True)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--depth", type=int, default=DEPTH, help="Number of transformer blocks.")
+    parser.add_argument("--width", type=int, default=WIDTH,
+                        help=f"Model width, a positive multiple of {HEAD_DIM}.")
+    parser.add_argument("--seed", type=int, default=42, help="PyTorch initialization seed.")
+    parser.add_argument("--max-vram-mib", type=int,
+                        help="Cap the PyTorch CUDA caching allocator for larger trials (MiB).")
     parser.add_argument("--batch-size", type=int, default=DEVICE_BATCH_SIZE,
                         help="Sequences per GPU microbatch. Reduce this if memory runs out.")
-    parser.add_argument("--sdpa", choices=["cudnn", "auto", "efficient"], default="cudnn",
-                        help="Prefer cuDNN (default), use PyTorch's choice or skip cuDNN.")
+    parser.add_argument("--sdpa", choices=["cudnn", "auto", "efficient", "flash"], default="cudnn",
+                        help="Prefer cuDNN (default), auto-select, skip cuDNN or require FlashAttention.")
     parser.add_argument("--smoke-test", action="store_true",
                         help="Test BF16 training and evaluation using synthetic tokens.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        build_model_config(args.depth, VOCAB_SIZE, args.width)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.max_vram_mib is not None and args.max_vram_mib <= 0:
+        parser.error("--max-vram-mib must be positive")
     # Each microbatch must divide both budgets without dropping evaluation tokens.
     common = math.gcd(TOTAL_BATCH_SIZE, EVAL_TOKENS) // MAX_SEQ_LEN
     if args.batch_size <= 0 or common % args.batch_size:
         parser.error(f"--batch-size must be a positive divisor of {common}")
+    return args
+
+
+def main():
+    args = parse_args()
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
-        parser.error("A CUDA-enabled PyTorch build and a GPU with native BF16 support are required.")
+        raise SystemExit("A CUDA-enabled PyTorch build and a GPU with native BF16 support are required.")
+    if args.max_vram_mib is not None:
+        total = torch.cuda.get_device_properties(0).total_memory
+        cap = args.max_vram_mib * 2**20
+        if cap > total:
+            raise SystemExit("--max-vram-mib exceeds device capacity")
+        torch.cuda.set_per_process_memory_fraction(cap / total)
 
     start_time = time.perf_counter()
-    torch.manual_seed(42)
+    torch.manual_seed(args.seed)
     torch.set_float32_matmul_precision("high")
     print(f"GPU: {torch.cuda.get_device_name()} | torch: {torch.__version__} | "
           f"SDPA preference: {args.sdpa} | batch: {args.batch_size}")
+    print(f"CUDA: {torch.version.cuda} | cuDNN: {torch.backends.cudnn.version()} | "
+          f"seed: {args.seed} | allocator cap (MiB): {args.max_vram_mib}")
     with attention_context(args.sdpa):
         if args.smoke_test:
-            smoke_test(args.batch_size)
+            smoke_test(args.batch_size, args.depth, args.width)
         else:
             with torch.cuda.stream(torch.cuda.Stream()):
-                train(args.batch_size, start_time)
+                train(args.batch_size, start_time, args.depth, args.width)
 
 
 if __name__ == "__main__":
