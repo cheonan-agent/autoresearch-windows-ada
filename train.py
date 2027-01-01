@@ -500,7 +500,7 @@ FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
 DEPTH = 4               # number of transformer layers
-DEVICE_BATCH_SIZE = 4    # sequences per GPU microbatch
+DEVICE_BATCH_SIZE = 5    # sequences per GPU microbatch
 
 # ---------------------------------------------------------------------------
 # Model setup and schedules
