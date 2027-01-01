@@ -36,6 +36,11 @@ class GPTConfig:
 
 
 def norm(x):
+    # CUDA autocast in torch 2.16 promotes rms_norm to FP32, which also
+    # widens the residual stream. Preserve BF16 I/O with the FP32 epsilon.
+    if x.is_cuda and x.dtype == torch.bfloat16:
+        with torch.autocast("cuda", enabled=False):
+            return F.rms_norm(x, (x.size(-1),), eps=torch.finfo(torch.float32).eps)
     return F.rms_norm(x, (x.size(-1),))
 
 

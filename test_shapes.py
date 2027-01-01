@@ -6,7 +6,7 @@ import unittest
 import torch
 
 from train import (GPT, HEAD_DIM, MAX_SEQ_LEN, TOTAL_BATCH_SIZE, VOCAB_SIZE,
-                   build_model_config, parse_args)
+                   build_model_config, norm, parse_args)
 
 
 class ShapeTests(unittest.TestCase):
@@ -40,6 +40,25 @@ class ShapeTests(unittest.TestCase):
                         self.assertEqual(model.window_sizes[i] == MAX_SEQ_LEN,
                                          str(i) in model.value_embeds)
                     self.assertEqual(model.window_sizes[-1], MAX_SEQ_LEN)
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+                         "requires CUDA BF16")
+    def test_rmsnorm_autocast(self):
+        torch.manual_seed(42)
+        for width in (128, 384, 512, 768, 1024):
+            with self.subTest(width=width):
+                x = torch.randn(128, width, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+                dy = torch.randn_like(x)
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    y = norm(x)
+                self.assertEqual(y.dtype, torch.bfloat16)
+                fp = x.detach().float().requires_grad_()
+                ref = torch.nn.functional.rms_norm(fp, (width,), eps=torch.finfo(torch.float32).eps)
+                dx, = torch.autograd.grad(y, x, dy)
+                expected, = torch.autograd.grad(ref, fp, dy.float())
+                for actual, target in ((y, ref), (dx, expected)):
+                    error = (actual.float() - target).norm() / target.norm()
+                    self.assertLess(error.item(), 0.01)
 
     def test_cli(self):
         args = parse_args("--depth 5 --width 640 --batch-size 10 --seed 7 --max-vram-mib 12288".split())
