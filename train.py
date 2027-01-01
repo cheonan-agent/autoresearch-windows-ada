@@ -172,7 +172,7 @@ class GPT(nn.Module):
         self.window_sizes = self._compute_window_sizes(config)
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
-            "pairs": nn.Embedding(16 * config.vocab_size, config.n_embd),
+            "pairs": nn.Embedding(32 * config.vocab_size, config.n_embd // 2),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
@@ -319,10 +319,14 @@ class GPT(nn.Module):
         assert T <= self.cos.size(1)
         cos_sin = self.cos[:, :T], self.sin[:, :T]
 
-        # A bounded pair table shares rows across adjacent token pairs.
+        # Two half-width tables assign different rows to the same token pair.
         prev = F.pad(idx[:, :-1], (1, 0))
-        pair_ids = (prev * 10007 + idx) % self.transformer.pairs.num_embeddings
-        x = self.transformer.wte(idx) + 0.25 * self.transformer.pairs(pair_ids)
+        rows = self.transformer.pairs.num_embeddings // 2
+        left = (prev * 10007 + idx) % rows
+        right = (prev + idx * 10009) % rows
+        pair_ids = torch.stack((left, right + rows), dim=-1)
+        pair_features = self.transformer.pairs(pair_ids).flatten(-2)
+        x = self.transformer.wte(idx) + 0.25 * pair_features
         x = norm(x)
         x0 = x
         for i, block in enumerate(self.transformer.h):
