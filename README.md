@@ -8,7 +8,7 @@ Windows PowerShell에서 NVIDIA GPU 한 장으로 GPT를 학습하고, 검증 �
 
 ## PowerShell에서 시작하기
 
-**검증 환경**은 Windows x64, GeForce RTX 4060 Ti 16GB, Python 3.10, PyTorch 2.9.1+cu128입니다. [Git](https://git-scm.com/downloads/win), [uv](https://docs.astral.sh/uv/getting-started/installation/), CUDA 12.8 빌드와 호환되는 NVIDIA 드라이버가 필요합니다. `uv`가 프로젝트 전용 환경에 PyTorch를 설치합니다. WSL, 별도 FlashAttention 패키지, Triton은 필요하지 않습니다.
+**검증 환경**은 Windows x64, GeForce RTX 4060 Ti 16GB, Python 3.14.10, PyTorch 2.16.0+cu135입니다. 저장소의 `.python-version`은 Python 3.14를 선택합니다. `pyproject.toml`에서 torch에만 [PyTorch cu135 인덱스](https://download.pytorch.org/whl/cu135/torch/)를 지정하고 나머지는 PyPI에서 가져옵니다. 재현에는 저장소에 포함된 `uv.lock`을 사용하세요. CUDA 13.5를 지원하는 드라이버가 필요합니다. 실험 PC의 드라이버 버전은 621.47입니다.
 
 ```powershell
 git clone https://github.com/cheonan-agent/autoresearch-windows-ada.git
@@ -30,6 +30,25 @@ uv run --locked train.py
 - 두 번째 명령은 준비 단계 11스텝을 거치고, 학습 시간이 300초에 도달하는 스텝까지 실행한 뒤 20,971,520토큰을 평가합니다. 준비와 평가에 걸리는 시간은 300초에 포함되지 않습니다.
 - 실험 결과는 마지막 요약에서 확인합니다. `val_bpb`는 검증 점수, `tokens_per_sec`는 준비 단계 이후 처리량, `peak_vram_mb`는 PyTorch가 할당한 최대 GPU 메모리(MiB)입니다. 실행마다 모델을 새로 초기화하며 체크포인트는 저장하지 않습니다.
 
+## 폭과 깊이 비교
+
+기준은 **4층 × 폭 384**, 헤드 차원 128, GPU 배치 4, 시드 42입니다. 다음 명령은 6층 × 폭 768의 GPU 사전 검사와 정식 실험을 차례로 실행합니다.
+
+```powershell
+uv run --locked train.py --depth 6 --width 768 --batch-size 4 --seed 42 --max-vram-mib 12288 --smoke-test
+uv run --locked train.py --depth 6 --width 768 --batch-size 4 --seed 42 --max-vram-mib 12288
+```
+
+- 폭은 128의 양의 배수로 지정합니다. 깊이와 독립적으로 정할 수 있습니다. SwiGLU 중간 폭은 모델 폭의 8/3에 가장 가까운 64의 배수입니다.
+- 마지막 층부터 전체 문맥과 512토큰 구간을 번갈아 봅니다. 전체 문맥을 보는 층에 값 임베딩을 둡니다.
+- GPU 배치로 1·2·4·5·10·20을 지원합니다. 누적 횟수는 배치에 맞춰 조정되어 학습 1회 갱신당 40,960토큰이 유지됩니다.
+- `--max-vram-mib`는 PyTorch CUDA 캐시 할당기에 설정하는 상한입니다. 다른 프로그램과 드라이버가 사용하는 메모리는 별도입니다. 메모리 할당이 실패하면 GPU 배치를 줄이세요.
+- `--sdpa cudnn`은 cuDNN을 우선합니다. `--sdpa flash`는 내장 FlashAttention만 허용합니다. `--sdpa efficient`는 효율적 어텐션과 수학 연산을 허용하고 `--sdpa auto`는 PyTorch에 선택을 맡깁니다.
+
+```powershell
+uv run --locked python -m unittest -v test_attention test_shapes
+```
+
 ## RTX 4060 Ti 16GB의 최초 기준 실행
 
 [학습 코드 d05e6a3](https://github.com/cheonan-agent/autoresearch-windows-ada/commit/d05e6a3a413039992456128057f26671fa77f7e2)로 8층 모델과 업데이트당 524,288토큰을 사용한 결과입니다. 데이터 준비 시간은 제외했습니다. GPU의 전력 설정과 다른 작업의 부하에 따라 처리량과 점수는 달라질 수 있습니다.
@@ -40,7 +59,7 @@ uv run --locked train.py
 
 총 44스텝에서 약 2,307만 토큰을 처리했습니다. 처리량은 준비 단계 11스텝을 제외한 33스텝에 대해 계산했습니다.
 
-## GPU 설정
+## 최초 실행의 GPU 설정
 
 아래 표는 최초 실행의 설정입니다. 최신값은 [실험 일지](RESEARCH.md)와 [학습 코드](train.py)의 설정에서 확인하세요.
 
@@ -68,7 +87,7 @@ uv run --locked python -m unittest -v test_attention
 
 ## 실험 기록
 
-`dec31-ada`의 E001까지는 `autoresearch/dec31-ada`에 보존했습니다. E002부터 [실험 일지](RESEARCH.md)와 채택 코드를 `main`에서 이어갑니다. [실험 절차](program.md)에 따라 각 실험에서는 [train.py](train.py)만 조정하고 [평가 코드](prepare.py)를 고정합니다. 원본 로그와 `results.tsv`는 로컬에서 보관하며 [analysis.ipynb](analysis.ipynb)로 분석할 수 있습니다.
+`dec31-ada`의 E001까지는 `autoresearch/dec31-ada`에 보존했습니다. E002부터 [실험 일지](RESEARCH.md)와 채택 코드를 `main`에서 이어갑니다. E202까지는 Python 3.10과 cu128, E203부터는 Python 3.14와 cu135를 사용했습니다. [실험 절차](program.md)에 따라 각 실험에서는 [train.py](train.py)만 조정하고 [평가 코드](prepare.py)를 고정합니다. 원본 로그와 `results.tsv`는 로컬에서 보관하며 [analysis.ipynb](analysis.ipynb)로 분석할 수 있습니다.
 
 <details>
 <summary>원본 프로젝트의 배경과 예시 그래프</summary>
