@@ -139,6 +139,31 @@ class CausalSelfAttention(nn.Module):
         return y
 
 
+class SwiGLU(torch.autograd.Function):
+    """Write both input gradients into their final locations without concatenating."""
+    @staticmethod
+    def forward(ctx, x):
+        gate, value = x.chunk(2, dim=-1)
+        activation = F.silu(gate)
+        ctx.save_for_backward(x, activation)
+        return activation * value
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, activation = ctx.saved_tensors
+        gate, value = x.chunk(2, dim=-1)
+        if torch.is_grad_enabled():
+            # Out variants are only valid for first-order gradients.
+            s = gate.sigmoid()
+            dg = grad * value * s * (1 + gate * (1 - s))
+            return torch.cat((dg, grad * gate * s), dim=-1)
+        result = torch.empty_like(x)
+        dg, dv = result.chunk(2, dim=-1)
+        torch.mul(grad, activation, out=dv)
+        torch.ops.aten.silu_backward.grad_input(grad * value, gate, grad_input=dg)
+        return result
+
+
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -148,8 +173,7 @@ class MLP(nn.Module):
         self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
 
     def forward(self, x):
-        gate, value = self.c_fc(x).chunk(2, dim=-1)
-        return self.c_proj(F.silu(gate) * value)
+        return self.c_proj(SwiGLU.apply(self.c_fc(x)))
 
 
 class Block(nn.Module):
