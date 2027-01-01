@@ -164,6 +164,32 @@ class Block(nn.Module):
         return x
 
 
+class TrainingLoss(torch.autograd.Function):
+    """Softmax cross-entropy for the BF16 training mean only."""
+
+    @staticmethod
+    def forward(ctx, scores, labels):
+        probs = scores.softmax(dim=-1)
+        mask = labels.ne(-1)
+        index = labels.masked_fill(~mask, 0).unsqueeze(-1)
+        count = mask.sum()
+        # The most likely class has probability at least 1 / vocabulary size.
+        maximum, pos = scores.max(dim=-1, keepdim=True)
+        log_z = maximum.float() - probs.gather(1, pos).float().log()
+        nll = log_z - scores.gather(1, index).float()
+        loss = nll.flatten().masked_fill_(~mask, 0).sum() / count
+        ctx.save_for_backward(probs, index, mask, count)
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad):
+        probs, index, mask, count = ctx.saved_tensors
+        scale = (mask * (grad / count)).to(probs.dtype).unsqueeze(-1)
+        gradient = probs * scale
+        gradient.scatter_add_(1, index, -scale)
+        return gradient, None
+
+
 class GPT(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -350,10 +376,8 @@ class GPT(nn.Module):
         scores = logits.view(-1, logits.size(-1))
         labels = targets.view(-1)
         if self.training and reduction == "mean" and scores.dtype == torch.bfloat16:
-            # Keep token losses in BF16 but accumulate their mean in FP32.
             with torch.autocast(scores.device.type, enabled=False):
-                losses = F.cross_entropy(scores, labels, ignore_index=-1, reduction="none")
-            return losses.sum(dtype=torch.float32) / labels.ne(-1).sum()
+                return TrainingLoss.apply(scores, labels)
 
         # The validation harness always receives FP32 per-token cross entropy.
         return F.cross_entropy(scores.float(), labels, ignore_index=-1, reduction=reduction)
