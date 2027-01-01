@@ -172,6 +172,7 @@ class GPT(nn.Module):
         self.window_sizes = self._compute_window_sizes(config)
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(config.vocab_size, config.n_embd),
+            "pair_gate": nn.Embedding(config.vocab_size, 1),
             "pairs": nn.Embedding(64 * config.vocab_size, config.n_embd // 4),
             "h": nn.ModuleList([Block(config, i) for i in range(config.n_layer)]),
         })
@@ -196,6 +197,7 @@ class GPT(nn.Module):
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
         torch.nn.init.zeros_(self.transformer.pairs.weight)
+        torch.nn.init.zeros_(self.transformer.pair_gate.weight)
         torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
         # Transformer blocks
         n_embd = self.config.n_embd
@@ -224,6 +226,7 @@ class GPT(nn.Module):
         # Cast embeddings to bf16
         self.transformer.wte.to(dtype=torch.bfloat16)
         self.transformer.pairs.to(dtype=torch.bfloat16)
+        self.transformer.pair_gate.to(dtype=torch.bfloat16)
         for ve in self.value_embeds.values():
             ve.to(dtype=torch.bfloat16)
 
@@ -257,7 +260,7 @@ class GPT(nn.Module):
         nparams = sum(p.numel() for p in self.parameters())
         value_embeds_numel = sum(ve.weight.numel() for ve in self.value_embeds.values())
         nparams_exclude = (self.transformer.wte.weight.numel() + self.transformer.pairs.weight.numel() +
-                           value_embeds_numel +
+                           self.transformer.pair_gate.weight.numel() + value_embeds_numel +
                           self.resid_lambdas.numel() + self.x0_lambdas.numel())
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
@@ -270,6 +273,7 @@ class GPT(nn.Module):
 
     def num_scaling_params(self):
         wte = self.transformer.wte.weight.numel() + self.transformer.pairs.weight.numel()
+        wte += self.transformer.pair_gate.weight.numel()
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
@@ -284,7 +288,7 @@ class GPT(nn.Module):
                         weight_decay=0.0, adam_betas=(0.8, 0.95), scalar_lr=0.5, value_embedding_lr=0.2):
         model_dim = self.config.n_embd
         matrix_params = list(self.transformer.h.parameters())
-        value_embeds_params = list(self.value_embeds.parameters())
+        value_embeds_params = [*self.value_embeds.parameters(), self.transformer.pair_gate.weight]
         embedding_params = [self.transformer.wte.weight, self.transformer.pairs.weight]
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
@@ -329,7 +333,9 @@ class GPT(nn.Module):
             (prev * 503 + idx * 5003) % rows + 3 * rows,
         ), dim=-1)
         pair_features = self.transformer.pairs(pair_ids).flatten(-2)
-        x = self.transformer.wte(idx) + 0.25 * pair_features
+        # Initialize each token at the same 0.25 mixture, then learn its reliance on context.
+        gate = 0.5 * self.transformer.pair_gate(idx).sigmoid()
+        x = self.transformer.wte(idx) + gate * pair_features
         x = norm(x)
         x0 = x
         for i, block in enumerate(self.transformer.h):
