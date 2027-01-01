@@ -142,14 +142,14 @@ class CausalSelfAttention(nn.Module):
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = nn.Linear(4 * config.n_embd, config.n_embd, bias=False)
+        # Match the parameter count of the 4x two-matrix MLP at width 384.
+        hidden = 8 * config.n_embd // 3
+        self.c_fc = nn.Linear(config.n_embd, 2 * hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
 
     def forward(self, x):
-        x = self.c_fc(x)
-        x = F.gelu(x, approximate="tanh")
-        x = self.c_proj(x)
-        return x
+        gate, value = self.c_fc(x).chunk(2, dim=-1)
+        return self.c_proj(F.silu(gate) * value)
 
 
 class Block(nn.Module):
