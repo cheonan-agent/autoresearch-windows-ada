@@ -32,7 +32,7 @@ uv run --locked train.py
 
 ## 폭과 깊이 비교
 
-기준은 **4층 × 폭 384**, 헤드 차원 128, GPU 배치 4, 시드 42입니다. 다음 명령은 6층 × 폭 768의 GPU 사전 검사와 정식 실험을 차례로 실행합니다.
+기준은 **4층 × 폭 384**, 헤드 차원 128, GPU 배치 4, 시드 42, 내장 FlashAttention입니다. RMSNorm의 입출력은 BF16을 유지하고 검증 손실은 FP32로 계산합니다. 다음 명령은 6층 × 폭 768의 GPU 사전 검사와 정식 실험을 차례로 실행합니다.
 
 ```powershell
 uv run --locked train.py --depth 6 --width 768 --batch-size 4 --seed 42 --max-vram-mib 12288 --smoke-test
@@ -48,6 +48,25 @@ uv run --locked train.py --depth 6 --width 768 --batch-size 4 --seed 42 --max-vr
 ```powershell
 uv run --locked python -m unittest -v test_attention test_shapes
 ```
+
+### 3 × 3 조합을 다시 측정하려면
+
+PowerShell에서 아래 블록을 실행하면 새 폴더에 각 실행의 로그를 기록합니다. 모델당 학습 시간은 5분이고 준비와 검증이 추가됩니다. 시드, GPU 배치, 학습량 기준, 어텐션을 동일하게 설정했습니다. GPU는 한 번에 하나의 실험만 실행합니다.
+
+```powershell
+$folder = Join-Path 'results' ("grid-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+foreach ($depth in 3, 4, 5) {
+    foreach ($width in 256, 384, 512) {
+        $log = Join-Path $folder "$depth-$width.log"
+        uv run --locked train.py --depth $depth --width $width --batch-size 4 --sdpa flash --seed 42 --max-vram-mib 12288 *> $log
+        if ($LASTEXITCODE -ne 0) { throw "Failed to train $depth x $width. See $log" }
+        Select-String -LiteralPath $log -Pattern '^(val_bpb|peak_vram_mb|peak_reserved_mb|tokens_per_sec):'
+    }
+}
+```
+
+10층·폭 1,024의 메모리를 확인하려면 같은 옵션에서 깊이와 폭을 바꾸고 `--smoke-test`를 먼저 실행하세요. 전체 검증에는 학습 시간과 비슷한 시간이 더 들 수 있습니다.
 
 ## RTX 4060 Ti 16GB의 최초 기준 실행
 
@@ -81,7 +100,7 @@ uv run --locked python -m unittest -v test_attention
 | 증상 | 해결 방법 |
 | --- | --- |
 | GPU 메모리 부족 | `uv run --locked train.py --batch-size 4` 또는 `--batch-size 2`를 사용하세요. 기울기 누적 횟수가 자동 조정됩니다. |
-| cuDNN 실행 오류 | `uv run --locked train.py --smoke-test --sdpa efficient`로 확인하고 실제 학습에도 같은 옵션을 적용하세요. `--sdpa auto`는 PyTorch의 기본 선택을 사용합니다. |
+| FlashAttention을 실행할 수 없음 | `uv run --locked train.py --smoke-test --sdpa cudnn` 또는 `--sdpa auto`로 확인하고 실제 학습에도 같은 옵션을 적용하세요. |
 | CUDA를 인식하지 못함 | `nvidia-smi`와 `uv run --locked python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`로 드라이버와 프로젝트 환경을 확인하세요. |
 | 토크나이저 또는 데이터 없음 | `uv run --locked prepare.py --download-workers 3`을 완료한 뒤 다시 실행하세요. |
 

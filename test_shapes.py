@@ -13,6 +13,7 @@ class ShapeTests(unittest.TestCase):
     def test_reference_layout(self):
         args = parse_args([])
         self.assertEqual((args.depth, args.width, args.seed, args.batch_size), (4, 384, 42, 4))
+        self.assertEqual(args.sdpa, "flash")
         self.assertEqual(TOTAL_BATCH_SIZE, 40960)
         with torch.device("meta"):
             model = GPT(build_model_config(args.depth, VOCAB_SIZE, args.width))
@@ -64,7 +65,7 @@ class ShapeTests(unittest.TestCase):
         args = parse_args("--depth 5 --width 640 --batch-size 10 --seed 7 --max-vram-mib 12288".split())
         self.assertEqual((args.depth, args.width, args.batch_size, args.seed, args.max_vram_mib),
                          (5, 640, 10, 7, 12288))
-        self.assertEqual(parse_args(["--sdpa", "flash"]).sdpa, "flash")
+        self.assertEqual(parse_args(["--sdpa", "cudnn"]).sdpa, "cudnn")
         for invalid in ("--depth 0", "--depth -2", "--width 0", "--width 500",
                         "--batch-size 8", "--max-vram-mib -1"):
             with self.subTest(invalid=invalid), contextlib.redirect_stderr(io.StringIO()):

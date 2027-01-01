@@ -748,8 +748,8 @@ def parse_args(argv=None):
                         help="Cap the PyTorch CUDA caching allocator for larger trials (MiB).")
     parser.add_argument("--batch-size", type=int, default=DEVICE_BATCH_SIZE,
                         help="Sequences per GPU microbatch. Reduce this if memory runs out.")
-    parser.add_argument("--sdpa", choices=["cudnn", "auto", "efficient", "flash"], default="cudnn",
-                        help="Prefer cuDNN (default), auto-select, skip cuDNN or require FlashAttention.")
+    parser.add_argument("--sdpa", choices=["flash", "auto", "cudnn", "efficient"], default="flash",
+                        help="Use FlashAttention (default), auto-select, prefer cuDNN or skip cuDNN.")
     parser.add_argument("--smoke-test", action="store_true",
                         help="Test BF16 training and evaluation using synthetic tokens.")
     args = parser.parse_args(argv)
