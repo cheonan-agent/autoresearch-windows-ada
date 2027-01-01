@@ -46,11 +46,10 @@ def has_ve(layer_idx, n_layer):
 
 def apply_rotary_emb(x, cos, sin):
     assert x.ndim == 4
-    d = x.shape[3] // 2
-    x1, x2 = x[..., :d], x[..., d:]
-    y1 = x1 * cos + x2 * sin
-    y2 = x1 * (-sin) + x2 * cos
-    return torch.cat([y1, y2], 3)
+    x1, x2 = x.chunk(2, dim=-1)
+    y1 = torch.addcmul(x1 * cos, x2, sin)
+    y2 = torch.addcmul(x2 * cos, x1, sin, value=-1)
+    return torch.cat((y1, y2), dim=-1)
 
 
 @lru_cache(maxsize=8)
