@@ -2,7 +2,7 @@
 
 Windows PowerShell에서 NVIDIA GPU 한 장으로 GPT를 학습하고, 검증 데이터의 바이트당 비트 수(`val_bpb`)로 실험을 비교합니다. 값이 낮을수록 좋습니다.
 
-[karpathy/autoresearch](https://github.com/karpathy/autoresearch)의 [한국어판](https://github.com/cheonan-agent/autoresearch/tree/0309b02414446f64c7723395181de2a95ab7daca)을 바탕으로 만든 독립 저장소입니다. 원본의 [데이터 준비와 평가 코드](prepare.py), 2,048토큰 문맥, 300초 학습 예산을 유지합니다.
+[karpathy/autoresearch](https://github.com/karpathy/autoresearch)의 [한국어판](https://github.com/cheonan-agent/autoresearch/tree/0309b02414446f64c7723395181de2a95ab7daca)을 바탕으로 만든 독립 저장소입니다. 원본의 [데이터 준비와 평가 코드](prepare.py), 2,048토큰 문맥, 기본 300초 학습 예산을 유지합니다.
 
 **[RTX 4060 Ti 실험 일지](RESEARCH.md)**에서 현재 채택한 코드, 검증 BPB, 처리량, 사용 메모리와 각 실험의 판단 근거를 확인할 수 있습니다. `main`은 채택한 설정을 반영합니다.
 
@@ -28,7 +28,7 @@ uv run --locked train.py
 
 - 첫 명령은 [ClimbMix](https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle) 훈련 샤드 10개와 고정 검증 샤드 1개를 받습니다. 전체 다운로드는 약 1GB입니다. `$HOME\.cache\autoresearch`에 데이터와 토크나이저가 있으면 재사용합니다.
 - 두 번째 명령은 준비 단계 11스텝을 거치고, 학습 시간이 300초에 도달하는 스텝까지 실행한 뒤 20,971,520토큰을 평가합니다. 준비와 평가에 걸리는 시간은 300초에 포함되지 않습니다.
-- 실험 결과는 마지막 요약에서 확인합니다. `val_bpb`는 검증 점수, `tokens_per_sec`는 준비 단계 이후 처리량, `peak_vram_mb`는 PyTorch가 할당한 최대 GPU 메모리(MiB)입니다. 실행마다 모델을 새로 초기화하며 체크포인트는 저장하지 않습니다.
+- 실험 결과는 마지막 요약에서 확인합니다. `val_bpb`는 검증 점수, `tokens_per_sec`는 준비 단계 이후 처리량, `peak_vram_mb`는 PyTorch가 할당한 최대 GPU 메모리(MiB)입니다. 실행마다 모델을 새로 초기화합니다. 기본값에서는 가중치를 저장하지 않습니다.
 
 ## 폭과 깊이 비교
 
@@ -96,6 +96,41 @@ foreach ($model in $models) {
 ```
 
 5분과 30분은 각 실행이 끝난 뒤 같은 검증 샤드에서 얻은 BPB로 비교합니다. 30분 실험은 학습 시간과 스케줄이 다르므로 기존 5분 실험 표와 구분합니다.
+
+### 장시간 학습과 가중치 저장
+
+아래 예시는 6층·폭 768을 한 시간 학습하고 최종 검증까지 마친 모델을 저장합니다. 기본 5분 실험과 같은 토크나이저와 검증 샤드를 사용합니다. 학습 데이터가 반복되는지 확인하려면 로그의 `epoch`을 보세요. 샤드는 파일 이름순으로 읽고, 캐시에 이미 있는 후속 샤드도 사용합니다.
+
+```powershell
+uv run --locked prepare.py --num-shards 24 --download-workers 3
+$folder = Join-Path 'results' ("long-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+$model = Join-Path $folder 'model.pt'
+$log = Join-Path $folder 'train.log'
+uv run --locked train.py --depth 6 --width 768 --batch-size 4 --sdpa flash --seed 42 --max-vram-mib 12288 --time-budget 3600 --save-model $model *> $log
+if ($LASTEXITCODE -ne 0) { throw "Training failed. See $log" }
+Get-Content -LiteralPath $log -Tail 14
+```
+
+`--save-model`에는 기존 디렉터리 안의 새 파일 경로를 지정합니다. 출력 파일에는 모델 설정, 최종 가중치, 검증 BPB, 학습 시간과 총 갱신 횟수가 들어 있습니다. 저장 시간은 측정에서 제외합니다. 옵티마이저와 데이터 로더 상태는 저장하지 않으므로 중간 재개용으로 쓸 수 없습니다.
+
+가중치를 불러올 때 `assign=True`를 사용하면 텐서별로 저장한 정밀도가 유지됩니다.
+
+```python
+import torch
+from train import GPT, GPTConfig
+
+saved = torch.load("model.pt", map_location="cpu", weights_only=True, mmap=True)
+model = GPT(GPTConfig(**saved["config"]))  # 회전 위치 임베딩 버퍼를 CPU에 생성
+model.load_state_dict(saved["state_dict"], strict=True, assign=True)
+model.eval()
+x = torch.tensor([[0, 1, 2, 3]], dtype=torch.long)
+with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
+    logits = model(x)
+print(saved["val_bpb"], saved["num_steps"], logits.shape)
+```
+
+위 Python 예시에서 `model.pt`는 실제로 저장한 가중치 파일의 경로로 바꿉니다.
 
 ## RTX 4060 Ti 16GB의 최초 기준 실행
 
