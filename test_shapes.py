@@ -81,6 +81,34 @@ class ShapeTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(["--save-model", str(path)])
 
+    def test_paired_bpb(self):
+        import numpy as np
+        from tools.compare_saved_models import compare
+
+        # Unequal byte counts require a ratio of sums. Both blocks have a 0.2 BPB gap.
+        blocks = np.array([[10., 5., 7.], [30., 45., 51.]])
+        blocks[:, 1:] *= np.log(2)
+        result = compare(blocks)
+        self.assertEqual(result["blocks"], 2)
+        self.assertAlmostEqual(result["bpb_a"], 1.25)
+        self.assertAlmostEqual(result["bpb_b"], 1.45)
+        for key in ("b_minus_a", "q025", "q975"):
+            self.assertAlmostEqual(result[key], 0.2)
+        swapped = compare(blocks[:, [0, 2, 1]])
+        self.assertAlmostEqual(swapped["b_minus_a"], -0.2)
+        identical = compare(blocks[:, [0, 1, 1]])
+        for key in ("b_minus_a", "q025", "q975"):
+            self.assertEqual(identical[key], 0.0)
+
+    def test_invalid_bpb_blocks(self):
+        import numpy as np
+        from tools.compare_saved_models import compare
+
+        for blocks in (np.ones((1, 3)), np.ones((2, 2)), np.zeros((2, 3)),
+                       np.array([[1., 1., 1.], [2., 1., np.nan]])):
+            with self.subTest(blocks=blocks), self.assertRaises(ValueError):
+                compare(blocks)
+
     def test_cli(self):
         args = parse_args("--depth 5 --width 640 --batch-size 10 --seed 7 --max-vram-mib 12288".split())
         self.assertEqual((args.depth, args.width, args.batch_size, args.seed, args.max_vram_mib),

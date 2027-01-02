@@ -4,7 +4,9 @@ Windows PowerShell에서 NVIDIA GPU 한 장으로 GPT를 학습하고, 검증 �
 
 [karpathy/autoresearch](https://github.com/karpathy/autoresearch)의 [한국어판](https://github.com/cheonan-agent/autoresearch/tree/0309b02414446f64c7723395181de2a95ab7daca)을 바탕으로 만든 독립 저장소입니다. 원본의 [데이터 준비와 평가 코드](prepare.py), 2,048토큰 문맥, 기본 300초 학습 예산을 유지합니다.
 
-**[RTX 4060 Ti 실험 일지](RESEARCH.md)**에서 현재 채택한 코드, 검증 BPB, 처리량, 사용 메모리와 각 실험의 판단 근거를 확인할 수 있습니다. `main`은 채택한 설정을 반영합니다.
+**[RTX 4060 Ti 실험 일지](RESEARCH.md)**에서 현재 채택한 코드, 검증 BPB, 처리량, 사용 메모리와 각 실험의 판단 근거를 확인할 수 있습니다. 기본 학습 시간은 5분이고 기본 모델은 4층·폭 384입니다.
+
+[장시간 학습 비교](RESEARCH.md#장시간-학습-비교)에서 1시간은 **8층·폭 640**(BPB 0.998526), 2시간은 **8층·폭 768**(0.969429)이 가장 낮은 점수를 기록했습니다. 2시간에 8층·폭 640의 BPB는 0.969656으로 차이가 약 0.00023에 그쳤고, 처리량은 폭 768보다 33.45% 높았습니다. 시간별로 비교한 후보가 다르고 각 장시간 실험은 시드 42로 한 번씩 실행했습니다.
 
 ## PowerShell에서 시작하기
 
@@ -131,6 +133,30 @@ print(saved["val_bpb"], saved["num_steps"], logits.shape)
 ```
 
 위 Python 예시에서 `model.pt`는 실제로 저장한 가중치 파일의 경로로 바꿉니다.
+
+### 저장한 두 모델을 같은 데이터로 다시 검증하기
+
+[추가 검증 결과](RESEARCH.md#상위-후보-추가-검증) · [비교 코드](tools/compare_saved_models.py)
+
+다음 예시는 2시간씩 학습한 8층·폭 768(H011)과 8층·폭 640(H008)을 비교합니다. 위 학습 예시에서 `--depth 8`, `--time-budget 7200`과 각 모델의 `--width`를 지정하고, 서로 다른 파일에 저장한 가중치가 필요합니다. 파일 경로는 실제 저장 위치에 맞춰 바꾸세요. 결과를 저장할 폴더는 미리 만들고 JSON 파일은 새 이름을 지정합니다.
+
+```powershell
+$folder = 'results/dec31-ada/horizon'
+uv run --locked python tools/compare_saved_models.py --pair "$folder/011.pt" "$folder/008.pt" --output "$folder/check-2h.json"
+```
+
+학습 때 사용한 토크나이저와 검증 샤드를 유지합니다. 이 도구는 GPU 배치 4와 FlashAttention으로 기존 검증 BPB를 재현한 뒤, 이어지는 같은 길이의 구간에서 두 모델을 함께 평가합니다. `--pair A B`의 차이(`b_minus_a`)가 양수면 A의 BPB가 더 낮습니다. `--pair`를 반복하면 지정한 모델을 모두 GPU에 올리고 같은 입력을 공유합니다.
+
+가중치는 이 저장소에 포함하지 않았습니다. [추가 검증의 블록별 합계](docs/ada-validation-blocks.csv)만으로 두 쌍의 BPB와 차이의 95% 구간을 CPU에서 다시 계산할 수 있습니다.
+
+```python
+import numpy as np
+from tools.compare_saved_models import compare
+
+blocks = np.loadtxt("docs/ada-validation-blocks.csv", delimiter=",", skiprows=1)
+print(compare(blocks[:, [0, 1, 2]]))  # 1시간 H005, H004
+print(compare(blocks[:, [0, 3, 4]]))  # 2시간 H011, H008
+```
 
 ## RTX 4060 Ti 16GB의 최초 기준 실행
 
