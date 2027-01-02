@@ -68,6 +68,35 @@ foreach ($depth in 3, 4, 5) {
 
 10층·폭 1,024의 메모리를 확인하려면 같은 옵션에서 깊이와 폭을 바꾸고 `--smoke-test`를 먼저 실행하세요. 전체 검증에는 학습 시간과 비슷한 시간이 더 들 수 있습니다.
 
+### 네 모델을 각각 30분씩 학습하기
+
+[5분과 30분 검증 결과 비교](RESEARCH.md#30분-학습-비교)
+
+`--time-budget`은 준비 단계 11회와 검증 시간을 제외한 학습 시간(초)입니다. 기본값은 300초입니다. `--time-budget 1800`을 지정하면 1,800초에 도달하는 첫 업데이트까지 학습합니다. 학습률과 Muon 가중치 감쇠는 이 시간에 맞춰 감소하고, Muon 모멘텀은 기존 설정대로 처음 300회 갱신에 걸쳐 조정합니다.
+
+아래 명령은 4층·폭 384, 5층·폭 384, 6층·폭 768, 10층·폭 1,024를 순서대로 새로 초기화합니다. 순수 학습에 2시간이 걸리고 준비와 검증 시간이 추가됩니다.
+
+```powershell
+$folder = Join-Path 'results' ("30min-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+$models = @(
+    @{ Depth = 4; Width = 384 }
+    @{ Depth = 5; Width = 384 }
+    @{ Depth = 6; Width = 768 }
+    @{ Depth = 10; Width = 1024 }
+)
+foreach ($model in $models) {
+    $depth = $model.Depth
+    $width = $model.Width
+    $log = Join-Path $folder "$depth-$width.log"
+    uv run --locked train.py --depth $depth --width $width --batch-size 4 --sdpa flash --seed 42 --max-vram-mib 12288 --time-budget 1800 *> $log
+    if ($LASTEXITCODE -ne 0) { throw "Failed to train $depth x $width. See $log" }
+    Select-String -LiteralPath $log -Pattern '^(val_bpb|training_seconds|peak_vram_mb|peak_reserved_mb|tokens_per_sec|num_steps):'
+}
+```
+
+5분과 30분은 각 실행이 끝난 뒤 같은 검증 샤드에서 얻은 BPB로 비교합니다. 30분 실험은 학습 시간과 스케줄이 다르므로 기존 5분 실험 표와 구분합니다.
+
 ## RTX 4060 Ti 16GB의 최초 기준 실행
 
 [학습 코드 d05e6a3](https://github.com/cheonan-agent/autoresearch-windows-ada/commit/d05e6a3a413039992456128057f26671fa77f7e2)로 8층 모델과 업데이트당 524,288토큰을 사용한 결과입니다. 데이터 준비 시간은 제외했습니다. GPU의 전력 설정과 다른 작업의 부하에 따라 처리량과 점수는 달라질 수 있습니다.
