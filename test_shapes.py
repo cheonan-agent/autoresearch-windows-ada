@@ -1,12 +1,14 @@
 """Regression tests for independent depth and width in the Ada experiments."""
 import contextlib
 import io
+from pathlib import Path
+import tempfile
 import unittest
 
 import torch
 
 from train import (GPT, HEAD_DIM, MAX_SEQ_LEN, TOTAL_BATCH_SIZE, VOCAB_SIZE,
-                   build_model_config, norm, parse_args)
+                   build_model_config, norm, parse_args, save_weights)
 
 
 class ShapeTests(unittest.TestCase):
@@ -61,6 +63,23 @@ class ShapeTests(unittest.TestCase):
                 for actual, target in ((y, ref), (dx, expected)):
                     error = (actual.float() - target).norm() / target.norm()
                     self.assertLess(error.item(), 0.01)
+
+    def test_weight_export(self):
+        self.assertIsNone(parse_args([]).save_model)
+        model = GPT(build_model_config(1, 128, 128))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "example.pt"
+            args = parse_args(["--save-model", str(path)])
+            save_weights(args.save_model, model, 1.1, 3600.2, 5000)
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+            self.assertEqual(saved["config"]["n_embd"], 128)
+            self.assertEqual(saved["num_steps"], 5000)
+            self.assertEqual(saved["val_bpb"], 1.1)
+            self.assertTrue(torch.equal(saved["state_dict"]["lm_head.weight"], model.lm_head.weight))
+            with self.assertRaises(FileExistsError):
+                save_weights(path, model, 1.2, 3600.0, 4999)
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(["--save-model", str(path)])
 
     def test_cli(self):
         args = parse_args("--depth 5 --width 640 --batch-size 10 --seed 7 --max-vram-mib 12288".split())

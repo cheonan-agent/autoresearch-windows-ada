@@ -11,6 +11,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, asdict
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -628,7 +629,20 @@ def smoke_test(batch_size, depth=DEPTH, width=WIDTH):
           f"peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
 
 
-def train(batch_size, start_time, depth=DEPTH, width=WIDTH, *, time_budget=TIME_BUDGET):
+def save_weights(path, model, val_bpb, training_seconds, num_steps):
+    """Save evaluated weights and configuration locally, outside the benchmark."""
+    with path.open("xb") as f:
+        torch.save({
+            "config": asdict(model.config),
+            "state_dict": model.state_dict(),
+            "val_bpb": val_bpb,
+            "training_seconds": training_seconds,
+            "num_steps": num_steps,
+        }, f)
+
+
+def train(batch_size, start_time, depth=DEPTH, width=WIDTH, *, time_budget=TIME_BUDGET,
+          save_model=None):
     try:
         tokenizer = Tokenizer.from_directory()
     except FileNotFoundError:
@@ -724,6 +738,9 @@ def train(batch_size, start_time, depth=DEPTH, width=WIDTH, *, time_budget=TIME_
     print(f"depth:            {model.config.n_layer}")
     print(f"width:            {model.config.n_embd}")
     print(f"peak_reserved_mb: {torch.cuda.max_memory_reserved() / 2**20:.1f}")
+    if save_model is not None:
+        save_weights(save_model, model, val_bpb, total_training_time, step)
+        print(f"Saved model: {save_model}")
 
 
 def attention_context(preference):
@@ -746,6 +763,8 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=42, help="PyTorch initialization seed.")
     parser.add_argument("--time-budget", type=int, default=TIME_BUDGET, metavar="SECONDS",
                         help="Timed training seconds, excluding warm-up and evaluation (default: %(default)s).")
+    parser.add_argument("--save-model", type=Path, metavar="FILE",
+                        help="Save final model weights after evaluation, without overwriting a file.")
     parser.add_argument("--max-vram-mib", type=int,
                         help="Cap the PyTorch CUDA caching allocator for larger trials (MiB).")
     parser.add_argument("--batch-size", type=int, default=DEVICE_BATCH_SIZE,
@@ -759,6 +778,11 @@ def parse_args(argv=None):
         build_model_config(args.depth, VOCAB_SIZE, args.width)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.save_model is not None:
+        if args.smoke_test:
+            parser.error("--save-model requires a training run")
+        if args.save_model.exists() or not args.save_model.parent.is_dir():
+            parser.error("--save-model requires a new file in an existing directory")
     if args.time_budget <= 0:
         parser.error("--time-budget must be positive")
     if args.max_vram_mib is not None and args.max_vram_mib <= 0:
@@ -793,7 +817,8 @@ def main():
             smoke_test(args.batch_size, args.depth, args.width)
         else:
             with torch.cuda.stream(torch.cuda.Stream()):
-                train(args.batch_size, start_time, args.depth, args.width, time_budget=args.time_budget)
+                train(args.batch_size, start_time, args.depth, args.width, time_budget=args.time_budget,
+                      save_model=args.save_model)
 
 
 if __name__ == "__main__":
