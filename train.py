@@ -1,7 +1,7 @@
 """
 Autoresearch pretraining on a single NVIDIA GPU under native Windows.
 Cherry-picked and simplified from nanochat.
-Usage: uv run --locked train.py [--depth 4] [--width 384] [--batch-size 4] [--smoke-test]
+Usage: uv run --locked train.py [--depth 4] [--width 384] [--batch-size 4] [--time-budget 300] [--smoke-test]
 """
 
 import argparse
@@ -628,7 +628,7 @@ def smoke_test(batch_size, depth=DEPTH, width=WIDTH):
           f"peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB")
 
 
-def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
+def train(batch_size, start_time, depth=DEPTH, width=WIDTH, *, time_budget=TIME_BUDGET):
     try:
         tokenizer = Tokenizer.from_directory()
     except FileNotFoundError:
@@ -639,7 +639,7 @@ def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
     grad_accum_steps = TOTAL_BATCH_SIZE // (batch_size * MAX_SEQ_LEN)
     train_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "train")
     x, y, epoch = next(train_loader)
-    print(f"Time budget: {TIME_BUDGET}s | Gradient accumulation steps: {grad_accum_steps}")
+    print(f"Time budget: {time_budget}s | Gradient accumulation steps: {grad_accum_steps}")
 
     # The loader refills the same two CUDA tensors for every microbatch.
     def backward():
@@ -652,12 +652,12 @@ def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
     copy_done = torch.cuda.Event()
     copy_done.record()
 
-    # Keep the same warm-up and five-minute measurement window as the original.
+    # Warm-up and final evaluation are outside the requested training budget.
     warmup_steps = 11
     smooth_train_loss = 0.0
     total_training_time = 0.0
     step = 0
-    while total_training_time < TIME_BUDGET:
+    while total_training_time < time_budget:
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         if step == 3:
@@ -681,7 +681,7 @@ def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
         train_loss = loss_sum.item() / grad_accum_steps
         if not math.isfinite(train_loss) or train_loss > 100:
             raise RuntimeError(f"Training diverged at step {step}: {train_loss}")
-        progress = total_training_time / TIME_BUDGET
+        progress = total_training_time / time_budget
         multiplier = update(model, optimizers, step, progress)
         torch.cuda.synchronize()
         dt = time.perf_counter() - t0
@@ -690,7 +690,7 @@ def train(batch_size, start_time, depth=DEPTH, width=WIDTH):
 
         smooth_train_loss = 0.9 * smooth_train_loss + 0.1 * train_loss
         debiased_loss = smooth_train_loss / (1 - 0.9 ** (step + 1))
-        remaining = max(0, TIME_BUDGET - total_training_time)
+        remaining = max(0, time_budget - total_training_time)
         phase = f"warmup {step+1}/{warmup_steps}" if step < warmup_steps else f"{100*progress:.1f}%"
         print(f"step {step:05d} ({phase}) | loss: {debiased_loss:.6f} | "
               f"lrm: {multiplier:.2f} | dt: {dt*1000:.0f}ms | "
@@ -744,6 +744,8 @@ def parse_args(argv=None):
     parser.add_argument("--width", type=int, default=WIDTH,
                         help=f"Model width, a positive multiple of {HEAD_DIM}.")
     parser.add_argument("--seed", type=int, default=42, help="PyTorch initialization seed.")
+    parser.add_argument("--time-budget", type=int, default=TIME_BUDGET, metavar="SECONDS",
+                        help="Timed training seconds, excluding warm-up and evaluation (default: %(default)s).")
     parser.add_argument("--max-vram-mib", type=int,
                         help="Cap the PyTorch CUDA caching allocator for larger trials (MiB).")
     parser.add_argument("--batch-size", type=int, default=DEVICE_BATCH_SIZE,
@@ -757,6 +759,8 @@ def parse_args(argv=None):
         build_model_config(args.depth, VOCAB_SIZE, args.width)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.time_budget <= 0:
+        parser.error("--time-budget must be positive")
     if args.max_vram_mib is not None and args.max_vram_mib <= 0:
         parser.error("--max-vram-mib must be positive")
     # Each microbatch must divide both budgets without dropping evaluation tokens.
@@ -789,7 +793,7 @@ def main():
             smoke_test(args.batch_size, args.depth, args.width)
         else:
             with torch.cuda.stream(torch.cuda.Stream()):
-                train(args.batch_size, start_time, args.depth, args.width)
+                train(args.batch_size, start_time, args.depth, args.width, time_budget=args.time_budget)
 
 
 if __name__ == "__main__":

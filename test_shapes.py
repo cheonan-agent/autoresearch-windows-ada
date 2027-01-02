@@ -14,6 +14,7 @@ class ShapeTests(unittest.TestCase):
         args = parse_args([])
         self.assertEqual((args.depth, args.width, args.seed, args.batch_size), (4, 384, 42, 4))
         self.assertEqual(args.sdpa, "flash")
+        self.assertEqual(args.time_budget, 300)
         self.assertEqual(TOTAL_BATCH_SIZE, 40960)
         with torch.device("meta"):
             model = GPT(build_model_config(args.depth, VOCAB_SIZE, args.width))
@@ -22,7 +23,7 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual(model.window_sizes, [512, 2048, 512, 2048])
 
     def test_independent_depth_width(self):
-        for depth in (3, 4, 5, 6, 8):
+        for depth in (3, 4, 5, 6, 8, 10):
             for width in (256, 384, 512, 640, 768, 1024):
                 with self.subTest(depth=depth, width=width):
                     cfg = build_model_config(depth, VOCAB_SIZE, width)
@@ -66,7 +67,8 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual((args.depth, args.width, args.batch_size, args.seed, args.max_vram_mib),
                          (5, 640, 10, 7, 12288))
         self.assertEqual(parse_args(["--sdpa", "cudnn"]).sdpa, "cudnn")
-        for invalid in ("--depth 0", "--depth -2", "--width 0", "--width 500",
+        self.assertEqual(parse_args(["--time-budget", "1800"]).time_budget, 1800)
+        for invalid in ("--time-budget 0", "--time-budget -1", "--depth 0", "--depth -2", "--width 0", "--width 500",
                         "--batch-size 8", "--max-vram-mib -1"):
             with self.subTest(invalid=invalid), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
